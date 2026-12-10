@@ -8402,13 +8402,28 @@ static NTSTATUS make_view(void *p)
     struct view_args *a = p;
     @autoreleasepool {
         id<MTLTexture> t = OBJ(a->texture);
-        MTLTextureSwizzleChannels s = MTLTextureSwizzleChannelsDefault;
-        if (a->swizzle)
-            s = MTLTextureSwizzleChannelsMake(a->swizzle & 0xff, a->swizzle >> 8 & 0xff, a->swizzle >> 16 & 0xff, a->swizzle >> 24 & 0xff);
-        id<MTLTexture> v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->format textureType:(MTLTextureType)a->type
-                                                     levels:NSMakeRange(a->level, a->levels)
-                                                     slices:NSMakeRange(a->slice, a->slices)
-                                                    swizzle:s];
+        if (!t) return 0;
+        id<MTLTexture> v = nil;
+        if (!a->swizzle && (MTLPixelFormat)a->format == t.pixelFormat && (MTLTextureType)a->type == t.textureType) {
+            v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->format textureType:(MTLTextureType)a->type
+                                          levels:NSMakeRange(a->level, a->levels)
+                                          slices:NSMakeRange(a->slice, a->slices)];
+        } else {
+            if ((t.usage & MTLTextureUsagePixelFormatView) == 0) {
+                static _Atomic u64 logged = 0;
+                if (atomic_fetch_add(&logged, 1) < 8)
+                    fprintf(stderr, "macbox_metal: refusing texture view without PixelFormatView (src fmt=%lu type=%lu -> view fmt=%llu type=%llu swz=%#llx)\n",
+                            (unsigned long)t.pixelFormat, (unsigned long)t.textureType, a->format, a->type, a->swizzle);
+                return 0;
+            }
+            MTLTextureSwizzleChannels s = MTLTextureSwizzleChannelsDefault;
+            if (a->swizzle)
+                s = MTLTextureSwizzleChannelsMake(a->swizzle & 0xff, a->swizzle >> 8 & 0xff, a->swizzle >> 16 & 0xff, a->swizzle >> 24 & 0xff);
+            v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->format textureType:(MTLTextureType)a->type
+                                          levels:NSMakeRange(a->level, a->levels)
+                                          slices:NSMakeRange(a->slice, a->slices)
+                                         swizzle:s];
+        }
         if (!v) return 0;
         a->resource_id = v.gpuResourceID._impl;
         a->handle = hand_out(v);

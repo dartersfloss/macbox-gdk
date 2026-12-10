@@ -1813,15 +1813,75 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
-/// `MTLTextureUsage` for a resource: shader read and pixel-format views,
+/// `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` restores speculative
+/// `MTLTextureUsageShaderWrite` on pure render targets).
+pub(crate) fn rt_compress_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_COMPRESS").is_none_or(|v| v != "0"))
+}
+
+/// `MACBOX_METAL_RT_NO_PFV` (default ON; `=0` disables and restores
+/// `MTLTextureUsagePixelFormatView` on single-sample, single-mip, non-array,
+/// non-typeless, non-sRGB-pair, non-stencil pure render/depth targets).
+pub(crate) fn rt_no_pfv_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_NO_PFV").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+fn is_typeless_or_swizzled_dxgi(dxgi: u32) -> bool {
+    matches!(
+        dxgi,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97 | 115 | 118
+    )
+}
+
+fn needs_pixel_format_view(desc: &ResourceDesc, raw_format: u64, no_pfv: bool) -> bool {
+    if !no_pfv {
+        return true;
+    }
+    if desc.flags & (RENDER_TARGET | DEPTH_FLAG) == 0 || desc.flags & UNORDERED != 0 {
+        return true;
+    }
+    if desc.dimension != TEXTURE_2D
+        || desc.sample_count.max(1) != 1
+        || desc.depth_or_array_size.max(1) != 1
+        || crate::resource::mip_count(desc) != 1
+    {
+        return true;
+    }
+    if is_typeless_or_swizzled_dxgi(desc.format) {
+        return true;
+    }
+    if format::has_stencil(raw_format)
+        || matches!(
+            raw_format,
+            mtl::RGBA8_UNORM
+                | mtl::RGBA8_UNORM_SRGB
+                | mtl::BGRA8_UNORM
+                | mtl::BGRA8_UNORM_SRGB
+                | mtl::RGB9E5_FLOAT
+                | mtl::ABGR4_UNORM
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// `MTLTextureUsage` for a resource: shader read, optional pixel-format views,
 /// render target for render targets and depth, shader write for unordered
 /// access.
-fn usage_for(desc: &ResourceDesc) -> u64 {
+fn usage_for_with(desc: &ResourceDesc, no_pfv: bool) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    1 | 0x10
+    1 | if needs_pixel_format_view(desc, raw, no_pfv) { 0x10 } else { 0 }
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
+}
+
+fn usage_for(desc: &ResourceDesc) -> u64 {
+    usage_for_with(desc, rt_no_pfv_enabled())
 }
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
@@ -1858,13 +1918,10 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     // upfront so aliased UAVs never force a remake, while leaving depth/stencil
     // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
     // lossless compression (and never requests invalid depth ShaderWrite).
-    // With `MACBOX_METAL_RT_COMPRESS=1`, omit speculative ShaderWrite on pure
-    // render targets (keeping it for UNORDERED and RGB9E5) so Apple7-9 GPUs
-    // retain lossless TBDR render-target compression.
-    let rt_compress = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("MACBOX_METAL_RT_COMPRESS").ok().as_deref() == Some("1"))
-    };
+    // With `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` disables), omit
+    // speculative ShaderWrite on pure render targets (keeping it for UNORDERED
+    // and RGB9E5) so Apple7-9 GPUs retain lossless TBDR render-target compression.
+    let rt_compress = rt_compress_enabled();
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
         && ((!rt_compress && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
@@ -2479,6 +2536,20 @@ impl MetalTexture {
             && swizzle == 0
         {
             return Some(Object { handle: self.handle, resource_id: self.resource_id });
+        }
+        if (self.usage & 0x10) == 0 && (format != self.format || kind != self.kind || swizzle != 0) {
+            static LOG_NO_PFV: AtomicU64 = AtomicU64::new(0);
+            if LOG_NO_PFV.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    self_format = self.format,
+                    view_format = format,
+                    self_kind = self.kind,
+                    view_kind = kind,
+                    swizzle,
+                    "metal: refusing cross-format/type/swizzle view on texture without PixelFormatView (MACBOX_METAL_RT_NO_PFV=1)"
+                );
+            }
+            return None;
         }
         let phys_key = (format, kind, phys_level, phys_levels, slice, slices, swizzle);
         if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&phys_key) {
@@ -3801,5 +3872,59 @@ mod tests {
         let unaligned_rel = [(0usize, 13usize, 13 + page)];
         assert_eq!(hash_sub_and_pages(&buf, &unaligned_rel, &mut out), hash_bytes(&buf));
         assert_eq!(out, [(0, hash_bytes(&buf[13..13 + page]))]);
+    }
+
+    #[test]
+    fn rt_compress_and_no_pfv_usage() {
+        let res = crate::resource::test_texture(1920, 1080, 10, 0);
+        let (_, mut base) = crate::resource::texture_memory(res).expect("test texture desc");
+        base.dimension = TEXTURE_2D;
+        base.depth_or_array_size = 1;
+        base.mip_levels = 1;
+        base.format = 10; // DXGI_FORMAT_R16G16B16A16_FLOAT
+        base.sample_count = 1;
+        base.flags = RENDER_TARGET;
+        // no_pfv=false keeps PixelFormatView (0x10) and omits ShaderWrite (0x2).
+        assert_eq!(usage_for_with(&base, false), 1 | 4 | 0x10);
+        // no_pfv=true omits 0x10 on concrete single-sample single-mip 2D RT.
+        assert_eq!(usage_for_with(&base, true), 1 | 4);
+
+        // Concrete D32_FLOAT depth target also qualifies for no_pfv=true.
+        base.format = 40; // DXGI_FORMAT_D32_FLOAT
+        base.flags = DEPTH_FLAG;
+        assert_eq!(usage_for_with(&base, true), 1 | 4);
+
+        // Stencil depth target must keep 0x10.
+        base.format = 20; // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+
+        // Typeless RT must keep 0x10.
+        base.flags = RENDER_TARGET;
+        base.format = 9; // DXGI_FORMAT_R16G16B16A16_TYPELESS
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+
+        // sRGB-pair RT (RGBA8_UNORM / BGRA8_UNORM) must keep 0x10.
+        base.format = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+        base.format = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+
+        // RGB9E5 must keep 0x10.
+        base.format = 67; // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+
+        // Concrete RT with MSAA, array layers, mipmaps, or UNORDERED must keep 0x10.
+        base.format = 10; // RGBA16F
+        base.sample_count = 4;
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+        base.sample_count = 1;
+        base.depth_or_array_size = 2;
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+        base.depth_or_array_size = 1;
+        base.mip_levels = 4;
+        assert_eq!(usage_for_with(&base, true) & 0x10, 0x10);
+        base.mip_levels = 1;
+        base.flags = RENDER_TARGET | UNORDERED;
+        assert_eq!(usage_for_with(&base, true), 1 | 2 | 4 | 0x10);
     }
 }
