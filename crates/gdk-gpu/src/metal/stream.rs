@@ -73,6 +73,79 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// GPU compute-shader detile from wrapped title memory (or a 64 KiB page
+    /// address table for multi-wrap textures) into private linear scratch,
+    /// followed by a blit copy into a destination texture subresource.
+    DetileUpload = 32,
+}
+
+/// Parameters for [`Stream::detile_upload`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DetileUploadArgs {
+    /// Wrapped zero-copy title memory `MTLBuffer` handle (or page-table buffer when `paged`).
+    pub(crate) src_buf: Handle,
+    /// Byte offset inside `src_buf` (16-byte aligned).
+    pub(crate) src_offset: u64,
+    /// Title virtual address of `src_buf + src_offset` (0 skips fixup recording).
+    pub(crate) src_va: u64,
+    /// Byte span read from `src_va` by the GPU detile pass.
+    pub(crate) src_len: u64,
+    /// Destination `MTLTexture` handle.
+    pub(crate) dst_tex: Handle,
+    /// `0` = Standard (`_S`), `1` = Display (`_D`).
+    pub(crate) kind: u32,
+    /// `log2(element_bytes)` (`0..=4`).
+    pub(crate) elog2: u32,
+    /// `log2(block_bytes)` (`8`, `12`, or `16`).
+    pub(crate) blog2: u32,
+    /// `log2(block_width)` in elements.
+    pub(crate) bw_log2: u32,
+    /// `log2(block_height)` in elements.
+    pub(crate) bh_log2: u32,
+    /// `true` when the mip lives inside the mip-tail block.
+    pub(crate) in_tail: bool,
+    /// Destination mip level (`mip - base_mip`).
+    pub(crate) level: u32,
+    /// Destination array slice.
+    pub(crate) slice: u32,
+    /// Padded blocks per block-row (`m.pitch / bw`, or `0` in tail).
+    pub(crate) pitch_blocks: u32,
+    /// Mip-tail X/Y origin in elements (`0` outside the tail).
+    pub(crate) tail_x: u32,
+    pub(crate) tail_y: u32,
+    /// Width/height to detile in elements (BC blocks for compressed formats).
+    pub(crate) elem_w: u32,
+    pub(crate) elem_h: u32,
+    /// Starting element row (`0` for a full subresource, `rows.start` for a band).
+    pub(crate) row_start: u32,
+    /// Linear scratch row pitch in bytes (16-byte aligned).
+    pub(crate) dst_row_bytes: u64,
+    /// Destination texel origin `[x, y]`.
+    pub(crate) origin: [u32; 2],
+    /// Destination texel extent `[w, h]`.
+    pub(crate) size: [u32; 2],
+    /// When `true`, `src_buf + src_offset` holds a `u64` table of 64 KiB page
+    /// GPU base addresses covering the tiled subresource instead of raw bytes.
+    pub(crate) paged: bool,
+    /// Byte offset (`start_va & 0xFFFF`) within the first 64 KiB page when `paged` is true.
+    pub(crate) page_off: u16,
+}
+
+impl DetileUploadArgs {
+    /// Packs `kind`, `elog2`, `blog2`, `bw_log2`, `bh_log2`, `in_tail`, `paged`,
+    /// `level`, `slice`, and `page_off` into operand word 3 of `K_DETILE_UPLOAD`.
+    pub(crate) fn packed_meta(&self) -> u64 {
+        u64::from(self.kind & 1)
+            | (u64::from(self.elog2 & 7) << 1)
+            | (u64::from(self.blog2 & 31) << 4)
+            | (u64::from(self.bw_log2 & 15) << 9)
+            | (u64::from(self.bh_log2 & 15) << 13)
+            | (u64::from(self.in_tail) << 17)
+            | (u64::from(self.paged) << 18)
+            | (u64::from(self.level & 0xff) << 24)
+            | (u64::from(self.slice & 0xffff) << 32)
+            | (u64::from(self.page_off) << 48)
+    }
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -607,6 +680,35 @@ impl Stream {
                 0,
             ],
         );
+    }
+
+    /// GPU compute-shader detile from wrapped title memory (or a 64 KiB page
+    /// address table when `args.paged`) into GPU-private scratch, followed by
+    /// a blit copy into `args.dst_tex`.
+    pub(crate) fn detile_upload(&mut self, args: &DetileUploadArgs) {
+        let packed_tail = u64::from(args.tail_x) | (u64::from(args.tail_y) << 32);
+        let packed_elem = u64::from(args.elem_w) | (u64::from(args.elem_h) << 32);
+        self.push(
+            Kind::DetileUpload,
+            &[
+                args.src_buf,
+                args.src_offset,
+                args.dst_tex,
+                args.packed_meta(),
+                u64::from(args.pitch_blocks),
+                packed_tail,
+                packed_elem,
+                u64::from(args.row_start),
+                args.dst_row_bytes,
+                u64::from(args.origin[0]),
+                u64::from(args.origin[1]),
+                u64::from(args.size[0]),
+                u64::from(args.size[1]),
+            ],
+        );
+        if args.src_va != 0 && args.src_len != 0 {
+            self.fix_place(0, 1, args.src_va, args.src_len);
+        }
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours

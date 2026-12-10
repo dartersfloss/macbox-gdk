@@ -58,6 +58,13 @@ static NTSTATUS submit(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         NSMutableArray *cb_unresident = nil;
+        NSMutableArray<id<MTLBuffer>> *detile_keep = nil;
+        int detile_used_slots[16];
+        int detile_used_n = 0;
+        int detile_jobs_used_slots[16];
+        int detile_jobs_used_n = 0;
+        u64 detile_done_serial = 0;
+        int detile_done_loaded = 0;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -1747,6 +1754,208 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_DETILE_UPLOAD: {
+                // Batch every consecutive `K_DETILE_UPLOAD` into chunks (up to 32 MiB)
+                // of ONE mega-dispatched compute pass (`detile_batch_2d_to_linear`)
+                // followed by ONE blit encoder copying every detiled slice.
+                u64 run_end = at;
+                while (run_end < a->words) {
+                    u64 rh = w[run_end], rk = rh & 0xffff, rl = (rh >> 16) & 0xffff;
+                    if (rk != K_DETILE_UPLOAD) break;
+                    if (rl != 14 || run_end + rl > a->words) { ok = 0; break; }
+                    run_end += rl;
+                }
+                if (!ok) break;
+                static int detile_batch_on = -1;
+                if (detile_batch_on < 0) {
+                    const char *v = getenv("MACBOX_METAL_DETILE_BATCH");
+                    detile_batch_on = !(v && strcmp(v, "0") == 0);
+                }
+                __unsafe_unretained id<MTLComputePipelineState> dp_batch = detile_batch_on ? detile_pipeline_kind(1) : nil;
+                __unsafe_unretained id<MTLComputePipelineState> dp_single = dp_batch ? nil : detile_pipeline_kind(0);
+                if (!dp_batch && !dp_single) { ok = 0; break; }
+                if (!detile_done_loaded) {
+                    os_unfair_lock_lock(&done_lock);
+                    u64 cur_done = done_contiguous;
+                    os_unfair_lock_unlock(&done_lock);
+                    u64 ev_val = event.signaledValue;
+                    u64 lcs = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
+                    detile_done_serial = (lcs > 0) ? cur_done : (cur_done > ev_val ? cur_done : ev_val);
+                    detile_done_loaded = 1;
+                }
+                const u64 DETILE_CHUNK_MAX = 32ull << 20;
+                const u64 DETILE_JOBS_MAX = 4096ull;
+                u64 pos = at;
+                while (pos < run_end) {
+                    u64 chunk_end = pos, chunk_bytes = 0, chunk_valid = 0, chunk_tiles = 0;
+                    while (chunk_end < run_end) {
+                        const u64 *co = w + chunk_end + 1;
+                        u64 meta = co[3];
+                        uint32_t elog2 = (uint32_t)((meta >> 1) & 7u);
+                        uint32_t elem_w = (uint32_t)(co[6] & 0xffffffffu);
+                        uint32_t elem_h = (uint32_t)(co[6] >> 32);
+                        u64 dst_row_bytes = co[8], size_w = co[11], size_h = co[12];
+                        __unsafe_unretained id<MTLBuffer> sb = co[0] ? OBJ(co[0]) : nil;
+                        __unsafe_unretained id<MTLTexture> dt = co[2] ? OBJ(co[2]) : nil;
+                        if (sb && dt && elem_w && elem_h && size_w && size_h && elog2 <= 4u) {
+                            u64 need = ((dst_row_bytes * (u64)elem_h) + 255ull) & ~255ull;
+                            u64 nt = (u64)((elem_w + 7u) / 8u) * (u64)((elem_h + 7u) / 8u);
+                            if (chunk_valid > 0 && (chunk_bytes + need > DETILE_CHUNK_MAX || chunk_valid >= DETILE_JOBS_MAX || chunk_tiles + nt > 0x7fffffffu)) break;
+                            chunk_bytes += need;
+                            chunk_valid++;
+                            chunk_tiles += nt;
+                        }
+                        chunk_end += 14;
+                    }
+                    if (chunk_valid == 0) { pos = chunk_end; continue; }
+                    int dslot = -1;
+                    id<MTLBuffer> dscratch = acquire_detile_pool(
+                        detile_ring_buf, detile_ring_serial, chunk_bytes, 4ull << 20,
+                        MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked,
+                        detile_done_serial, last_serial + 1, &dslot);
+                    if (!dscratch) { ok = 0; break; }
+                    if (dslot >= 0 && detile_used_n < 16) detile_used_slots[detile_used_n++] = dslot;
+                    if (!detile_keep) detile_keep = [NSMutableArray new];
+                    [detile_keep addObject:dscratch];
+
+                    id<MTLBuffer> djobs = nil;
+                    if (dp_batch) {
+                        int jslot = -1;
+                        djobs = acquire_detile_pool(
+                            detile_jobs_buf, detile_jobs_serial, chunk_valid * sizeof(struct detile_job), 65536ull,
+                            MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked,
+                            detile_done_serial, last_serial + 1, &jslot);
+                        if (djobs) {
+                            if (jslot >= 0 && detile_jobs_used_n < 16) detile_jobs_used_slots[detile_jobs_used_n++] = jslot;
+                            [detile_keep addObject:djobs];
+                        }
+                    }
+                    ERR_AUX_COMPUTE("aux:detile");
+                    COMPUTE
+                    if (compute_dirty & 1) {
+                        fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
+                        compute_dirty &= ~1;
+                    }
+                    if (dp_batch && djobs && chunk_tiles > 0) {
+                        struct detile_job *dj = (struct detile_job *)djobs.contents;
+                        u64 off = 0, ji = 0, tile_acc = 0, prev_src_h = 0, prev_src_gpu = 0;
+                        for (u64 cur = pos; cur < chunk_end; cur += 14) {
+                            const u64 *co = w + cur + 1;
+                            u64 meta = co[3];
+                            uint32_t elog2 = (uint32_t)((meta >> 1) & 7u);
+                            uint32_t elem_w = (uint32_t)(co[6] & 0xffffffffu);
+                            uint32_t elem_h = (uint32_t)(co[6] >> 32);
+                            u64 dst_row_bytes = co[8], size_w = co[11], size_h = co[12];
+                            __unsafe_unretained id<MTLBuffer> sb = co[0] ? OBJ(co[0]) : nil;
+                            __unsafe_unretained id<MTLTexture> dt = co[2] ? OBJ(co[2]) : nil;
+                            if (!sb || !dt || !elem_w || !elem_h || !size_w || !size_h || elog2 > 4u) continue;
+                            u64 need = ((dst_row_bytes * (u64)elem_h) + 255ull) & ~255ull;
+                            uint32_t tx_n = (elem_w + 7u) / 8u, ty_n = (elem_h + 7u) / 8u;
+                            tile_acc += (u64)tx_n * (u64)ty_n;
+                            if (co[0] != prev_src_h) {
+                                prev_src_h = co[0];
+                                prev_src_gpu = sb.gpuAddress;
+                                [compute useResource:sb usage:MTLResourceUsageRead];
+                                [detile_keep addObject:sb];
+                            }
+                            dj[ji++] = (struct detile_job){
+                                .src_gpu = prev_src_gpu + co[1],
+                                .dst_off = (uint32_t)off,
+                                .tile_end = (uint32_t)tile_acc,
+                                .tiles_x = tx_n,
+                                .meta = (uint32_t)(meta & 0x7ffffu),
+                                .pitch_blocks = (uint32_t)co[4],
+                                .tail_x = (uint32_t)(co[5] & 0xffffffffu),
+                                .tail_y = (uint32_t)(co[5] >> 32),
+                                .elem_w = elem_w,
+                                .elem_h = elem_h,
+                                .row_start = (uint32_t)co[7],
+                                .dst_row_bytes = (uint32_t)dst_row_bytes,
+                                .page_off = (uint32_t)(meta >> 48),
+                            };
+                            off += need;
+                        }
+                        if (ji > 0 && tile_acc > 0) {
+                            uint32_t tot = (uint32_t)tile_acc;
+                            uint32_t gw = tot > 65535u ? 65535u : tot;
+                            uint32_t gh = (tot + gw - 1u) / gw;
+                            struct detile_batch_meta bm = { (uint32_t)ji, tot, gw, 0 };
+                            fn_c_pipe(compute, sel_c_pipe, dp_batch);
+                            RESET_COMPUTE_CACHE();
+                            fn_c_buf(compute, sel_c_buf, djobs, 0, 0);
+                            fn_c_buf(compute, sel_c_buf, dscratch, 0, 1);
+                            fn_c_bytes(compute, sel_c_bytes, &bm, sizeof(bm), 2);
+                            fn_c_disp(compute, sel_c_disp, MTLSizeMake(gw, gh, 1), MTLSizeMake(8, 8, 1));
+                            GPROF_TAG(4);
+                        }
+                    } else {
+                        __unsafe_unretained id<MTLComputePipelineState> dp = dp_single ?: detile_pipeline_kind(0);
+                        if (!dp) { ok = 0; break; }
+                        fn_c_pipe(compute, sel_c_pipe, dp);
+                        RESET_COMPUTE_CACHE();
+                        u64 off = 0;
+                        for (u64 cur = pos; cur < chunk_end; cur += 14) {
+                            const u64 *co = w + cur + 1;
+                            u64 meta = co[3];
+                            uint32_t kind = (uint32_t)(meta & 1u);
+                            uint32_t elog2 = (uint32_t)((meta >> 1) & 7u);
+                            uint32_t blog2 = (uint32_t)((meta >> 4) & 31u);
+                            uint32_t bw_log2 = (uint32_t)((meta >> 9) & 15u);
+                            uint32_t bh_log2 = (uint32_t)((meta >> 13) & 15u);
+                            uint32_t in_tail = (uint32_t)((meta >> 17) & 1u);
+                            uint32_t paged = (uint32_t)((meta >> 18) & 1u);
+                            uint32_t page_off = (uint32_t)(meta >> 48);
+                            uint32_t elem_w = (uint32_t)(co[6] & 0xffffffffu);
+                            uint32_t elem_h = (uint32_t)(co[6] >> 32);
+                            u64 dst_row_bytes = co[8], size_w = co[11], size_h = co[12];
+                            __unsafe_unretained id<MTLBuffer> sb = co[0] ? OBJ(co[0]) : nil;
+                            __unsafe_unretained id<MTLTexture> dt = co[2] ? OBJ(co[2]) : nil;
+                            if (!sb || !dt || !elem_w || !elem_h || !size_w || !size_h || elog2 > 4u) continue;
+                            u64 need = ((dst_row_bytes * (u64)elem_h) + 255ull) & ~255ull;
+                            struct detile_args da = {
+                                kind, elog2, blog2, bw_log2, bh_log2, in_tail,
+                                (uint32_t)co[4], (uint32_t)(co[5] & 0xffffffffu), (uint32_t)(co[5] >> 32),
+                                elem_w, elem_h, (uint32_t)co[7], (uint32_t)dst_row_bytes, paged, page_off,
+                            };
+                            fn_c_buf(compute, sel_c_buf, sb, (NSUInteger)co[1], 0);
+                            fn_c_buf(compute, sel_c_buf, dscratch, (NSUInteger)off, 1);
+                            fn_c_bytes(compute, sel_c_bytes, &da, sizeof(da), 2);
+                            fn_c_disp(compute, sel_c_disp, MTLSizeMake((elem_w + 7u) / 8u, (elem_h + 7u) / 8u, 1), MTLSizeMake(8, 8, 1));
+                            GPROF_TAG(4);
+                            off += need;
+                        }
+                    }
+
+                    // Pass 2: one blit encoder copying every detiled slice to its texture.
+                    BLIT
+                    GPROF_TAG(2);
+                    u64 off = 0;
+                    for (u64 cur = pos; cur < chunk_end; cur += 14) {
+                        const u64 *co = w + cur + 1;
+                        u64 meta = co[3];
+                        uint32_t elog2 = (uint32_t)((meta >> 1) & 7u);
+                        u64 level = (meta >> 24) & 0xffull;
+                        u64 slice = (meta >> 32) & 0xffffull;
+                        uint32_t elem_w = (uint32_t)(co[6] & 0xffffffffu);
+                        uint32_t elem_h = (uint32_t)(co[6] >> 32);
+                        u64 dst_row_bytes = co[8], origin_x = co[9], origin_y = co[10], size_w = co[11], size_h = co[12];
+                        __unsafe_unretained id<MTLBuffer> sb = co[0] ? OBJ(co[0]) : nil;
+                        __unsafe_unretained id<MTLTexture> dt = co[2] ? OBJ(co[2]) : nil;
+                        if (!sb || !dt || !elem_w || !elem_h || !size_w || !size_h || elog2 > 4u) continue;
+                        u64 scratch_bytes = dst_row_bytes * (u64)elem_h;
+                        u64 need = (scratch_bytes + 255ull) & ~255ull;
+                        [blit copyFromBuffer:dscratch sourceOffset:(NSUInteger)off
+                           sourceBytesPerRow:(NSUInteger)dst_row_bytes sourceBytesPerImage:(NSUInteger)scratch_bytes
+                                  sourceSize:MTLSizeMake((NSUInteger)size_w, (NSUInteger)size_h, 1)
+                                   toTexture:dt destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+                           destinationOrigin:MTLOriginMake((NSUInteger)origin_x, (NSUInteger)origin_y, 0)];
+                        off += need;
+                    }
+                    pos = chunk_end;
+                }
+                if (ok) at = run_end - len;
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
@@ -2685,6 +2894,8 @@ static NTSTATUS submit(void *p)
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
                 atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
+                for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
+                for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             free(gprof_recs); gprof_recs = NULL;
@@ -2783,6 +2994,7 @@ static NTSTATUS submit(void *p)
             (void)tlab;
             (void)rect_scratch;
             (void)depth_scratch;
+            (void)detile_keep;
             (void)cb_retain;
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             if (done.status == MTLCommandBufferStatusError) {
@@ -2939,6 +3151,8 @@ static NTSTATUS submit(void *p)
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
                 atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
+                for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
+                for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
             if (!gprof_handed_off) {
                 if (gprof_recs) { free(gprof_recs); gprof_recs = NULL; }

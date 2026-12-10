@@ -4417,3 +4417,131 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
     let _ = std::fs::remove_dir_all(&root);
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit") else { return };
+    const PAGE: usize = 1 << 16;
+    let cases = [
+        ("rgba8_64kb_s_off0", 256u32, 256u32, 1u32, 4u32, 1u32, format::mtl::RGBA8_UNORM, false, Swizzle::SW_64KB_S, 0usize),
+        ("rgba16f_64kb_d_off4k", 256, 256, 1, 8, 1, format::mtl::RGBA16_FLOAT, false, Swizzle::SW_64KB_D, 0x1000),
+        ("bc7_64kb_s_off8k", 512, 512, 1, 16, 4, format::mtl::BC7_RGBA_UNORM, true, Swizzle::SW_64KB_S, 0x2000),
+        ("rgba8_4kb_s_off12k", 256, 256, 1, 4, 1, format::mtl::RGBA8_UNORM, false, Swizzle::SW_4KB_S, 0x3000),
+    ];
+    for (label, w, h, mips, bpe, block, mtl_fmt, compressed, swizzle, page_off) in cases {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips,
+            element_bytes: bpe,
+            block,
+            samples: 1,
+            swizzle,
+        })
+        .unwrap();
+
+        let info = &layout.mips[0];
+        let row_src = info.width as usize * bpe as usize;
+        let lin_len = row_src * info.height as usize;
+        let expected: Vec<u8> = (0..lin_len)
+            .map(|i| ((i.wrapping_mul(41) ^ (bpe as usize * 17) ^ page_off) & 0xff) as u8)
+            .collect();
+        let mut flat_tiled = vec![0u8; layout.size as usize];
+        layout.tile(&mut flat_tiled, 0, 0, &expected, row_src, lin_len).unwrap();
+
+        let tex = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO,
+                format: mtl_fmt,
+                width: u64::from(w),
+                height: u64::from(h),
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: 1,
+                storage: 2,
+                ..Default::default()
+            })
+            .expect("private texture");
+
+        let (mut args, sub_base, sub_len) =
+            texture::build_gpu_detile_plan(&layout, tex.handle, w, h, compressed, 0, 0, 0, None)
+                .expect("gpu detile plan");
+        let sub_bytes = &flat_tiled[sub_base..sub_base + sub_len];
+        let total_span = page_off + sub_len;
+        let n_pages = total_span.div_ceil(PAGE);
+        assert!(n_pages >= 2, "{label}: test must span multiple 64 KiB wraps");
+
+        // Scatter the tiled bytes across `n_pages` separate, disjoint 64 KiB Metal wraps.
+        let mut page_mems: Vec<Memory> = Vec::with_capacity(n_pages);
+        let mut page_wraps = Vec::with_capacity(n_pages);
+        let mut page_gpus: Vec<u64> = Vec::with_capacity(n_pages);
+        for pi in 0..n_pages {
+            let mem = Memory::new(PAGE);
+            let p_lo = pi * PAGE;
+            let p_hi = p_lo + PAGE;
+            let copy_lo = p_lo.max(page_off);
+            let copy_hi = p_hi.min(page_off + sub_len);
+            if copy_lo < copy_hi {
+                let dst_off = copy_lo - p_lo;
+                let src_off = copy_lo - page_off;
+                mem.bytes()[dst_off..dst_off + (copy_hi - copy_lo)]
+                    .copy_from_slice(&sub_bytes[src_off..src_off + (copy_hi - copy_lo)]);
+            }
+            let w_buf = m.wrap(mem.at, mem.len).expect("wrap disjoint page");
+            page_gpus.push(w_buf.gpu);
+            page_wraps.push(w_buf);
+            page_mems.push(mem);
+        }
+
+        let pt_mem = Memory::new(PAGE);
+        let pt_bytes = n_pages * std::mem::size_of::<u64>();
+        // SAFETY: `pt_mem` is 64 KiB >= `pt_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page_gpus.as_ptr().cast::<u8>(), pt_mem.at, pt_bytes);
+        }
+        let pt_wrap = m.wrap(pt_mem.at, pt_mem.len).expect("wrap page table");
+
+        args.src_buf = pt_wrap.handle;
+        args.src_offset = 0;
+        args.src_va = 0;
+        args.paged = true;
+        args.page_off = page_off as u16;
+
+        let mut s = Stream::default();
+        s.detile_upload(&args);
+        let serial = m.submit(&mut s).expect("submit paged detile");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "{label}: GPU did not finish");
+        assert_eq!(m.errors(), 0, "{label}: paged detile errored");
+
+        let row_dl = row_src.next_multiple_of(256);
+        let img_dl = row_dl * info.height as usize;
+        let out = Memory::new(img_dl.next_multiple_of(PAGE));
+        let ow = m.wrap(out.at, out.len).expect("wrap download");
+        let mut ds = Stream::default();
+        ds.download(tex.handle, 0, 0, [0; 3], [w, h, 1], ow.handle, 0, row_dl as u64, img_dl as u64);
+        let ser = m.submit(&mut ds).expect("submit download");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+        assert_eq!(m.errors(), 0);
+        for y in 0..info.height as usize {
+            assert_eq!(
+                &out.bytes()[y * row_dl..y * row_dl + row_src],
+                &expected[y * row_src..(y + 1) * row_src],
+                "{label} row {y} mismatch"
+            );
+        }
+
+        m.release(ow.handle);
+        m.release(pt_wrap.handle);
+        for w_buf in page_wraps {
+            m.release(w_buf.handle);
+        }
+        m.release(tex.handle);
+        drop(page_mems);
+        drop(pt_mem);
+    }
+}

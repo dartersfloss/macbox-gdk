@@ -996,16 +996,176 @@ pub(crate) fn remove_slot(t: &MetalTexture) {
     t.live_slots.fetch_sub(1, Ordering::Relaxed);
 }
 
-struct UploadCmd {
-    buf: Handle,
-    offset: u64,
-    row: u64,
-    image: u64,
-    tex: Handle,
+enum UploadCmd {
+    Copy {
+        buf: Handle,
+        offset: u64,
+        row: u64,
+        image: u64,
+        tex: Handle,
+        mip: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+    },
+    Detile(super::stream::DetileUploadArgs),
+}
+
+impl UploadCmd {
+    fn emit(self, stream: &mut Stream) {
+        match self {
+            UploadCmd::Copy { buf, offset, row, image, tex, mip, slice, origin, size } => {
+                stream.upload(buf, offset, row, image, tex, mip, slice, origin, size);
+            }
+            UploadCmd::Detile(args) => stream.detile_upload(&args),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            UploadCmd::Copy { image, size, .. } => image.saturating_mul(u64::from(size[2].max(1))),
+            UploadCmd::Detile(a) => a.dst_row_bytes.saturating_mul(u64::from(a.elem_h)),
+        }
+    }
+}
+
+/// GPU compute-shader detiling (`MACBOX_METAL_GPU_DETILE`, on by default;
+/// `=0` forces CPU detiling): reads console-tiled bytes from zero-copy
+/// single-wrap title memory, paged multi-wrap title memory, or staged slices
+/// into a GPU-private linear scratch buffer for blitting into Metal textures.
+pub(crate) fn gpu_detile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_GPU_DETILE")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"))
+            .unwrap_or(true)
+    })
+}
+
+/// Paged zero-copy GPU detiling for multi-wrap streaming textures
+/// (`MACBOX_METAL_GPU_DETILE_PAGED`, on by default; `=0` falls back to staged
+/// CPU `memcpy` into staging buffers).
+pub(crate) fn gpu_detile_paged_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_GPU_DETILE_PAGED")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"))
+            .unwrap_or(true)
+    })
+}
+
+/// Builds the GPU detile parameters for a 2D/array console-tiled subresource
+/// (or partial row band) if supported by `detile_2d_to_linear`. Returns
+/// `(args_without_src, sub_base_offset_in_texture, sub_tiled_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_gpu_detile_plan(
+    layout: &gdk_formats::texture::Layout,
+    tex_handle: Handle,
+    tex_w: u32,
+    tex_h: u32,
+    compressed: bool,
+    base_mip: u32,
     mip: u32,
     slice: u32,
-    origin: [u32; 3],
-    size: [u32; 3],
+    band_rows: Option<std::ops::Range<u32>>,
+) -> Option<(super::stream::DetileUploadArgs, usize, usize)> {
+    use gdk_formats::texture::{Dimension, Swizzle};
+    if layout.desc.dimension == Dimension::Tex3d || layout.desc.samples != 1 || layout.thick {
+        return None;
+    }
+    let (kind, blog2) = match layout.desc.swizzle {
+        Swizzle::SW_256B_S => (0u32, 8u32),
+        Swizzle::SW_256B_D => (1, 8),
+        Swizzle::SW_4KB_S => (0, 12),
+        Swizzle::SW_4KB_D => (1, 12),
+        Swizzle::SW_64KB_S => (0, 16),
+        Swizzle::SW_64KB_D => (1, 16),
+        _ => return None,
+    };
+    let elem_bytes = layout.desc.element_bytes;
+    if !elem_bytes.is_power_of_two() || elem_bytes > 16 || mip < base_mip {
+        return None;
+    }
+    let elog2 = elem_bytes.trailing_zeros();
+    let m = layout.mips.get(mip as usize)?;
+    if m.depth != 1 || m.width == 0 || m.height == 0 {
+        return None;
+    }
+    let [bw, bh, _] = layout.block;
+    if !bw.is_power_of_two() || !bh.is_power_of_two() {
+        return None;
+    }
+    let (bw_log2, bh_log2) = (bw.trailing_zeros(), bh.trailing_zeros());
+    let mip_w = (tex_w >> mip).max(1);
+    let mip_h = (tex_h >> mip).max(1);
+    let block_h = if compressed { 4u32 } else { 1u32 };
+    let (row_start, elem_h, origin_y, size_h) = match band_rows {
+        Some(rows) => {
+            let r0 = rows.start.min(m.height);
+            let r1 = rows.end.min(m.height);
+            if r0 >= r1 {
+                return None;
+            }
+            let y_px = r0.saturating_mul(block_h);
+            let h_px = r1.saturating_mul(block_h).min(mip_h).saturating_sub(y_px);
+            if h_px == 0 {
+                return None;
+            }
+            (r0, r1 - r0, y_px, h_px)
+        }
+        None => (0u32, m.height, 0u32, mip_h),
+    };
+    let sub_base = u64::from(slice).checked_mul(layout.slice_size)?.checked_add(m.offset)?;
+    let (in_tail, tail_x, tail_y, pitch_blocks, eff_sub_base, sub_len, eff_row_start) = match m.tail {
+        Some(t) => (true, t.x, t.y, 0u32, sub_base, 1u64 << blog2, row_start),
+        None => {
+            let pb = m.pitch / bw;
+            if pb == 0 || m.width > pb.saturating_mul(bw) {
+                return None;
+            }
+            let yb_first = row_start / bh;
+            let yb_last = (row_start + elem_h - 1) / bh;
+            let band_off = (u64::from(yb_first) * u64::from(pb)) << blog2;
+            let len = (u64::from(yb_last - yb_first + 1) * u64::from(pb)) << blog2;
+            let base = sub_base.checked_add(band_off)?;
+            let rel_row_start = row_start - yb_first * bh;
+            (false, 0, 0, pb, base, len, rel_row_start)
+        }
+    };
+    if eff_sub_base.checked_add(sub_len).is_none_or(|end| end > layout.size) {
+        return None;
+    }
+    let dst_row_bytes = (u64::from(m.width) * u64::from(elem_bytes)).next_multiple_of(16);
+    Some((
+        super::stream::DetileUploadArgs {
+            src_buf: 0,
+            src_offset: 0,
+            src_va: 0,
+            src_len: sub_len,
+            dst_tex: tex_handle,
+            kind,
+            elog2,
+            blog2,
+            bw_log2,
+            bh_log2,
+            in_tail,
+            level: mip - base_mip,
+            slice,
+            pitch_blocks,
+            tail_x,
+            tail_y,
+            elem_w: m.width,
+            elem_h,
+            row_start: eff_row_start,
+            dst_row_bytes,
+            origin: [0, origin_y],
+            size: [mip_w, size_h],
+            paged: false,
+            page_off: 0,
+        },
+        eff_sub_base as usize,
+        sub_len as usize,
+    ))
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -1035,6 +1195,9 @@ static UP_FALSE_DIRTY_N: AtomicU64 = AtomicU64::new(0);
 static UP_UNTRACKED_N: AtomicU64 = AtomicU64::new(0);
 static UP_CMDS_N: AtomicU64 = AtomicU64::new(0);
 static UP_BYTES_N: AtomicU64 = AtomicU64::new(0);
+static UP_GDET_ZC_N: AtomicU64 = AtomicU64::new(0);
+static UP_GDET_PAGED_N: AtomicU64 = AtomicU64::new(0);
+static UP_GDET_STG_N: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn take_upload_stats(frames: f64) -> String {
     let f = frames.max(1.0);
@@ -1050,8 +1213,16 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
     let untrk_n = UP_UNTRACKED_N.swap(0, Ordering::Relaxed) as f64 / f;
     let cmds = UP_CMDS_N.swap(0, Ordering::Relaxed) as f64 / f;
     let kib = UP_BYTES_N.swap(0, Ordering::Relaxed) as f64 / 1024.0 / f;
+    let gdet_zc = UP_GDET_ZC_N.swap(0, Ordering::Relaxed) as f64 / f;
+    let gdet_pg = UP_GDET_PAGED_N.swap(0, Ordering::Relaxed) as f64 / f;
+    let gdet_stg = UP_GDET_STG_N.swap(0, Ordering::Relaxed) as f64 / f;
+    let gdet_s = if gdet_zc > 0.0 || gdet_pg > 0.0 || gdet_stg > 0.0 {
+        format!(" gdet={gdet_zc:.1}z/{gdet_pg:.1}p/{gdet_stg:.1}s")
+    } else {
+        String::new()
+    };
     format!(
-        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB)"
+        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB){gdet_s}"
     )
 }
 
@@ -1302,7 +1473,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
             for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                c.emit(stream);
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -1316,7 +1487,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            c.emit(stream);
         }
         batch.finish().into_iter().collect()
     }
@@ -1581,11 +1752,11 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             if timed {
                 UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
                 UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-                let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+                let b: u64 = cmds.iter().map(UploadCmd::bytes).sum();
                 UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
             }
             for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                c.emit(stream);
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -1606,11 +1777,11 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         if timed {
             UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
             UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-            let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+            let b: u64 = cmds.iter().map(UploadCmd::bytes).sum();
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            c.emit(stream);
         }
         batch.finish().into_iter().collect()
     };
@@ -2295,6 +2466,7 @@ struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
     prefer_large: bool,
+    pins: Vec<super::memory::Pins>,
 }
 
 impl StagingBatch {
@@ -2306,6 +2478,13 @@ impl StagingBatch {
             done: Vec::new(),
             current: None,
             prefer_large: !tight_staging_pools() && est_bytes >= (4 << 20),
+            pins: Vec::new(),
+        }
+    }
+
+    fn pin(&mut self, pins: super::memory::Pins) {
+        if !pins.is_empty() {
+            self.pins.push(pins);
         }
     }
 
@@ -2348,7 +2527,11 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None })
+        (!self.done.is_empty() || !self.pins.is_empty()).then_some(Staging {
+            _chunks: self.done,
+            _late: None,
+            _pins: self.pins,
+        })
     }
 }
 
@@ -2358,6 +2541,7 @@ impl StagingBatch {
 pub(crate) struct Staging {
     _chunks: Vec<StagingChunk>,
     _late: Option<crate::descriptor::metal::Published>,
+    _pins: Vec<super::memory::Pins>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -2369,7 +2553,7 @@ unsafe impl Sync for Staging {}
 pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
-    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None }))
+    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None, _pins: Vec::new() }))
 }
 
 impl Staging {
@@ -2946,9 +3130,9 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None);
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None, true);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            c.emit(stream);
         }
         batch.finish()
     }
@@ -2964,9 +3148,11 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, true)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None);
+        // Recorded into a deferred command list segment rather than immediate upload:
+        // disable zero-copy title-wrap references (still uses staged GPU detiling).
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None, false);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            c.emit(stream);
         }
         batch.finish()
     }
@@ -3032,7 +3218,7 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None, None);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None, None, true);
     }
 
     fn detile_dirty_with_map(
@@ -3043,7 +3229,7 @@ impl MetalTexture {
         phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
         pre_wraps: Option<&[(usize, usize)]>,
     ) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map, pre_wraps);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map, pre_wraps, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3058,6 +3244,7 @@ impl MetalTexture {
         batch: &mut StagingBatch,
         phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
         pre_wraps: Option<&[(usize, usize)]>,
+        allow_zero_copy: bool,
     ) {
         let Some(layout) = self.layout.as_ref() else {
             self.uploading.store(false, Ordering::Release);
@@ -3383,8 +3570,13 @@ impl MetalTexture {
         };
         {
             let element = layout.desc.element_bytes;
-            let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
+            let compressed = format::compressed(self.format);
+            let block_h = if compressed { 4u32 } else { 1u32 };
             let level = |n: u32, mip: u32| (n >> mip).max(1);
+            let use_gpu_detile = gpu_detile_enabled();
+            let use_gpu_paged = use_gpu_detile && gpu_detile_paged_enabled();
+            let timed_gdet = super::queue::stats_timing_on();
+            let mut page_addrs: Vec<u64> = Vec::new();
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
             let mut first_upload_page_hashes: Vec<(usize, usize, u64)> = Vec::new();
@@ -3406,6 +3598,101 @@ impl MetalTexture {
                     let band_rows = rows.len();
                     let band_bytes = band_rows * row as usize;
                     if h_px > 0 && band_bytes > 0 {
+                        if use_gpu_detile
+                            && let Some((mut args, sub_base, sub_len)) = build_gpu_detile_plan(
+                                layout,
+                                self.handle,
+                                self.width,
+                                self.height,
+                                compressed,
+                                self.base_mip,
+                                mip,
+                                slice,
+                                Some(rows.clone()),
+                            )
+                        {
+                            let start_va = (memory + sub_base) as u64;
+                            let no_unmapped = st.unmapped.is_empty()
+                                || st
+                                    .unmapped
+                                    .range((memory + sub_base) / page..(memory + sub_base + sub_len).div_ceil(page))
+                                    .next()
+                                    .is_none();
+                            // Path A: single-wrap zero-copy GPU detile.
+                            if allow_zero_copy && no_unmapped {
+                                let (place, zc_pins) = super::memory::collecting(|| {
+                                    super::memory::translate_single_wrap(start_va, sub_len as u64)
+                                });
+                                if let Some(pl) = place
+                                    && (pl.offset & 15) == 0
+                                {
+                                    args.src_buf = pl.handle;
+                                    args.src_offset = pl.offset;
+                                    args.src_va = start_va;
+                                    batch.pin(zc_pins);
+                                    cmds.push(UploadCmd::Detile(args));
+                                    if timed_gdet {
+                                        UP_GDET_ZC_N.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    st.hashes[sub] = 2;
+                                    uploaded_any = true;
+                                    continue;
+                                }
+                                // Path A2: paged zero-copy multi-wrap GPU detile.
+                                if use_gpu_paged {
+                                    let (ok_pg, pg_pins) = super::memory::collecting(|| {
+                                        super::memory::translate_paged_wraps(start_va, sub_len as u64, &mut page_addrs)
+                                    });
+                                    if ok_pg && !page_addrs.is_empty() {
+                                        let pt_bytes = page_addrs.len() * std::mem::size_of::<u64>();
+                                        if let Some((pt_h, pt_off, pt_ptr, _saved)) = batch.alloc(pt_bytes) {
+                                            // SAFETY: `batch.alloc(pt_bytes)` returned a unique slice of at least `pt_bytes`.
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    page_addrs.as_ptr().cast::<u8>(),
+                                                    pt_ptr,
+                                                    pt_bytes,
+                                                );
+                                            }
+                                            args.src_buf = pt_h;
+                                            args.src_offset = pt_off;
+                                            args.src_va = 0;
+                                            args.paged = true;
+                                            args.page_off = (start_va & 0xFFFF) as u16;
+                                            batch.pin(pg_pins);
+                                            cmds.push(UploadCmd::Detile(args));
+                                            if timed_gdet {
+                                                UP_GDET_PAGED_N.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            st.hashes[sub] = 2;
+                                            uploaded_any = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            // Path B: staged GPU detile (copies raw tiled slice, skips CPU detile).
+                            if let Some((stg_h, stg_off, stg_ptr, _saved)) = batch.alloc(sub_len) {
+                                // SAFETY: `batch.alloc(sub_len)` returned a unique slice of at least `sub_len`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        tiled.as_ptr().add(sub_base),
+                                        stg_ptr,
+                                        sub_len,
+                                    );
+                                }
+                                args.src_buf = stg_h;
+                                args.src_offset = stg_off;
+                                args.src_va = 0;
+                                cmds.push(UploadCmd::Detile(args));
+                                if timed_gdet {
+                                    UP_GDET_STG_N.fetch_add(1, Ordering::Relaxed);
+                                }
+                                st.hashes[sub] = 2;
+                                uploaded_any = true;
+                                continue;
+                            }
+                        }
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -3422,7 +3709,7 @@ impl MetalTexture {
                             failed_subs.push(sub);
                             continue;
                         }
-                        cmds.push(UploadCmd {
+                        cmds.push(UploadCmd::Copy {
                             buf: handle,
                             offset,
                             row,
@@ -3495,6 +3782,101 @@ impl MetalTexture {
                     }
                     h
                 };
+                if use_gpu_detile
+                    && let Some((mut args, sub_base, sub_len)) = build_gpu_detile_plan(
+                        layout,
+                        self.handle,
+                        self.width,
+                        self.height,
+                        compressed,
+                        self.base_mip,
+                        mip,
+                        slice,
+                        None,
+                    )
+                {
+                    let start_va = (memory + sub_base) as u64;
+                    let no_unmapped = st.unmapped.is_empty()
+                        || st
+                            .unmapped
+                            .range((memory + sub_base) / page..(memory + sub_base + sub_len).div_ceil(page))
+                            .next()
+                            .is_none();
+                    // Path A: single-wrap zero-copy GPU detile.
+                    if allow_zero_copy && no_unmapped {
+                        let (place, zc_pins) = super::memory::collecting(|| {
+                            super::memory::translate_single_wrap(start_va, sub_len as u64)
+                        });
+                        if let Some(pl) = place
+                            && (pl.offset & 15) == 0
+                        {
+                            args.src_buf = pl.handle;
+                            args.src_offset = pl.offset;
+                            args.src_va = start_va;
+                            batch.pin(zc_pins);
+                            cmds.push(UploadCmd::Detile(args));
+                            if timed_gdet {
+                                UP_GDET_ZC_N.fetch_add(1, Ordering::Relaxed);
+                            }
+                            st.hashes[sub] = hash;
+                            uploaded_any = true;
+                            continue;
+                        }
+                        // Path A2: paged zero-copy multi-wrap GPU detile.
+                        if use_gpu_paged {
+                            let (ok_pg, pg_pins) = super::memory::collecting(|| {
+                                super::memory::translate_paged_wraps(start_va, sub_len as u64, &mut page_addrs)
+                            });
+                            if ok_pg && !page_addrs.is_empty() {
+                                let pt_bytes = page_addrs.len() * std::mem::size_of::<u64>();
+                                if let Some((pt_h, pt_off, pt_ptr, _saved)) = batch.alloc(pt_bytes) {
+                                    // SAFETY: `batch.alloc(pt_bytes)` returned a unique slice of at least `pt_bytes`.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            page_addrs.as_ptr().cast::<u8>(),
+                                            pt_ptr,
+                                            pt_bytes,
+                                        );
+                                    }
+                                    args.src_buf = pt_h;
+                                    args.src_offset = pt_off;
+                                    args.src_va = 0;
+                                    args.paged = true;
+                                    args.page_off = (start_va & 0xFFFF) as u16;
+                                    batch.pin(pg_pins);
+                                    cmds.push(UploadCmd::Detile(args));
+                                    if timed_gdet {
+                                        UP_GDET_PAGED_N.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    st.hashes[sub] = hash;
+                                    uploaded_any = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // Path B: staged GPU detile (copies raw tiled bytes, skips CPU detile).
+                    if let Some((stg_h, stg_off, stg_ptr, _saved)) = batch.alloc(sub_len) {
+                        // SAFETY: `batch.alloc(sub_len)` returned a unique slice of at least `sub_len`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                tiled.as_ptr().add(sub_base),
+                                stg_ptr,
+                                sub_len,
+                            );
+                        }
+                        args.src_buf = stg_h;
+                        args.src_offset = stg_off;
+                        args.src_va = 0;
+                        cmds.push(UploadCmd::Detile(args));
+                        if timed_gdet {
+                            UP_GDET_STG_N.fetch_add(1, Ordering::Relaxed);
+                        }
+                        st.hashes[sub] = hash;
+                        uploaded_any = true;
+                        continue;
+                    }
+                }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -3526,7 +3908,7 @@ impl MetalTexture {
                     failed_subs.push(sub);
                     continue;
                 }
-                cmds.push(UploadCmd {
+                cmds.push(UploadCmd::Copy {
                     buf: handle,
                     offset,
                     row,

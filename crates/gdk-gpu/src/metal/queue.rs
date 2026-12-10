@@ -683,6 +683,11 @@ fn upload_viewed() {
         return;
     }
     let started = std::time::Instant::now();
+    // Hold `BUILDING.read` across texture refresh AND `enqueue_submit` so any
+    // concurrent `unwrap` / `unwrap_deferred` (which takes `BUILDING.write`
+    // before draining or sampling `pending_token`) waits for zero-copy GPU
+    // detile uploads referencing wrapped title memory.
+    let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
     let mut uploads = super::Stream::default();
     let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)

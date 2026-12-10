@@ -563,11 +563,12 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
-    if w.lazy.load(Ordering::Acquire) && w.lazy.swap(false, Ordering::AcqRel) {
+    if w.lazy.load(Ordering::Acquire) {
         if let Some(m) = super::metal() {
             m.set_resident(w.handle, true);
         }
-        if w.page_id().is_none()
+        if w.lazy.swap(false, Ordering::AcqRel)
+            && w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
@@ -1242,6 +1243,92 @@ impl Drop for WrapCacheGuard {
             c.active = c.active.saturating_sub(1);
         });
     }
+}
+
+/// Read-only single-wrap lookup for zero-copy GPU detiling: returns a `Place`
+/// only when `[va, va + len)` lies wholly inside one existing wrap under a
+/// single `WRAPS.read()` hold (never allocating a new wrap or span). Promotes
+/// lazy/cold wraps into Metal residency and pins the wrap when called inside
+/// [`collecting`].
+pub(crate) fn translate_single_wrap(va: u64, len: u64) -> Option<Place> {
+    if va == 0 || len == 0 {
+        return None;
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let place = find(&map, va as usize)?;
+    if (place.left as u64) < len || place.gpu == 0 {
+        return None;
+    }
+    // Pin before `ensure_resident` so `cold_unresident_pass` cannot evict `handle` in between.
+    collect(place.handle, place.wrap_id);
+    ensure_resident(place.handle);
+    note_page_used(va, len);
+    Some(place)
+}
+
+/// Read-only multi-wrap 64 KiB page-table lookup for paged zero-copy GPU
+/// detiling (`MACBOX_METAL_GPU_DETILE_PAGED=1`). Populates `out_pages` with
+/// one 64-bit `MTLBuffer.gpuAddress` per 64 KiB virtual page covering
+/// `[va, va + len)` under a single `WRAPS.read()` hold, never allocating new
+/// wraps or spans. Returns `true`, ensures residency, and pins every
+/// referenced wrap (when called inside [`collecting`]) only if every 64 KiB
+/// page is wholly covered by an existing 16-byte-aligned wrap; otherwise
+/// clears `out_pages` and returns `false` with zero pins added.
+pub(crate) fn translate_paged_wraps(va: u64, len: u64, out_pages: &mut Vec<u64>) -> bool {
+    out_pages.clear();
+    if va == 0 || len == 0 {
+        return false;
+    }
+    const PAGE: usize = 1 << 16;
+    let start = va as usize;
+    let Some(end) = start.checked_add(len as usize) else {
+        return false;
+    };
+    let p0 = start >> 16;
+    let p1 = end.div_ceil(PAGE);
+    let n_pages = p1 - p0;
+    out_pages.reserve(n_pages);
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut pins: Vec<(Handle, u64)> = Vec::new();
+    let mut cur_start = usize::MAX;
+    let mut cur_end = 0usize;
+    let mut cur_gpu = 0u64;
+    for p in p0..p1 {
+        let page_va = p << 16;
+        let hi = (page_va + PAGE).min(end);
+        let page_gpu = if cur_start <= page_va && cur_end >= hi {
+            cur_gpu.wrapping_add((page_va - cur_start) as u64)
+        } else {
+            let Some(place) = find(&map, page_va) else {
+                out_pages.clear();
+                return false;
+            };
+            if place.left < (hi - page_va) || place.gpu == 0 {
+                out_pages.clear();
+                return false;
+            }
+            let pin = (place.handle, place.wrap_id);
+            if pins.last() != Some(&pin) {
+                pins.push(pin);
+            }
+            cur_start = page_va;
+            cur_end = page_va.saturating_add(place.left);
+            cur_gpu = place.gpu;
+            place.gpu
+        };
+        if (page_gpu & 15) != 0 {
+            out_pages.clear();
+            return false;
+        }
+        out_pages.push(page_gpu);
+    }
+    for (h, wid) in pins {
+        // Pin before `ensure_resident` so `cold_unresident_pass` cannot evict `h` in between.
+        collect(h, wid);
+        ensure_resident(h);
+    }
+    note_page_used(va, len);
+    true
 }
 
 /// The place of `va`, if it is in a wrap; `len` bytes from it lie in one
@@ -3701,6 +3788,47 @@ mod tests {
             1,
         );
         assert_eq!(capped, vec![(0x9000, 64 << 20, 10)]);
+    }
+
+    #[test]
+    fn translate_paged_wraps_resolves_multi_wrap_and_rejects_gaps() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED translate_paged_wraps_resolves_multi_wrap_and_rejects_gaps: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        // Allocate a 3-page region and wrap pages 0 and 1 separately (leaving page 2 unwrapped).
+        // SAFETY: fresh committed allocation owned by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base & (PAGE - 1), 0);
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+
+        let mut pages = Vec::new();
+        // Multi-wrap spanning pages 0 and 1 with non-zero offset inside page 0 succeeds and pins both wraps.
+        let (ok, pins) = collecting(|| translate_paged_wraps((base + 0x4000) as u64, (PAGE + 0x2000) as u64, &mut pages));
+        assert!(ok, "contiguous multi-wrap must resolve");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pins.wrap_ids.len(), 2, "must pin both wraps");
+        assert_ne!(pages[0], 0);
+        assert_ne!(pages[1], 0);
+        assert_eq!(pages[0] & 15, 0);
+        assert_eq!(pages[1] & 15, 0);
+
+        // Spanning into unwrapped page 2 must fail cleanly with zero pins added.
+        let (ok_gap, pins_gap) = collecting(|| translate_paged_wraps(base as u64, (2 * PAGE + 64) as u64, &mut pages));
+        assert!(!ok_gap, "range crossing unwrapped page must fail");
+        assert!(pages.is_empty());
+        assert!(pins_gap.wrap_ids.is_empty());
+
+        unwrap(base + PAGE, 0);
+        unwrap(base, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
 

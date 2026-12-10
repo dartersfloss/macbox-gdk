@@ -5646,7 +5646,191 @@ enum {
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh
 };
+
+// Compute kernels for GPU-side console texture detiling (`MACBOX_METAL_GPU_DETILE=1`):
+// reads RDNA2 non-XOR tiled bytes (SW_256B_S/D, SW_4KB_S/D, SW_64KB_S/D, 1..16 BPE,
+// standard mips, mip tails, and partial row bands) directly from wrapped single-wrap
+// or paged multi-wrap title memory into a GPU-private linear scratch buffer for blit.
+static const char *DETILE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct DetileArgs {\n"
+    "    uint kind, elog2, blog2, bw_log2, bh_log2, in_tail;\n"
+    "    uint pitch_blocks, tail_x, tail_y, elem_w, elem_h, row_start, dst_row_bytes, paged, page_off;\n"
+    "};\n"
+    "static inline uint detile_intra(uint kind, uint elog2, uint blog2, uint x, uint y) {\n"
+    "    uint off = 0u, mx = 4u, my = 4u;\n"
+    "    if (elog2 == 0u) {\n"
+    "        mx = 4u; my = 4u;\n"
+    "        off = (kind == 0u)\n"
+    "            ? ((x & 15u) | ((y & 15u) << 4u))\n"
+    "            : ((x & 7u) | (((y >> 1u) & 1u) << 3u) | ((y & 1u) << 4u) | (((y >> 2u) & 1u) << 5u) | (((x >> 3u) & 1u) << 6u) | (((y >> 3u) & 1u) << 7u));\n"
+    "    } else if (elog2 == 1u) {\n"
+    "        mx = 4u; my = 3u;\n"
+    "        off = ((x & 7u) << 1u) | ((y & 7u) << 4u) | (((x >> 3u) & 1u) << 7u);\n"
+    "    } else if (elog2 == 2u) {\n"
+    "        mx = 3u; my = 3u;\n"
+    "        off = (kind == 0u)\n"
+    "            ? (((x & 3u) << 2u) | ((y & 7u) << 4u) | (((x >> 2u) & 1u) << 7u))\n"
+    "            : (((x & 3u) << 2u) | ((y & 3u) << 4u) | (((x >> 2u) & 1u) << 6u) | (((y >> 2u) & 1u) << 7u));\n"
+    "    } else if (elog2 == 3u) {\n"
+    "        mx = 3u; my = 2u;\n"
+    "        off = (kind == 0u)\n"
+    "            ? (((x & 1u) << 3u) | ((y & 3u) << 4u) | (((x >> 1u) & 3u) << 6u))\n"
+    "            : (((x & 1u) << 3u) | ((y & 1u) << 4u) | (((x >> 1u) & 3u) << 5u) | (((y >> 1u) & 1u) << 7u));\n"
+    "    } else {\n"
+    "        mx = 2u; my = 2u;\n"
+    "        off = (kind == 0u)\n"
+    "            ? (((y & 3u) << 4u) | ((x & 3u) << 6u))\n"
+    "            : (((x & 1u) << 4u) | ((y & 1u) << 5u) | (((x >> 1u) & 1u) << 6u) | (((y >> 1u) & 1u) << 7u));\n"
+    "    }\n"
+    "    for (uint bit = 8u; bit < blog2; bit += 2u) {\n"
+    "        uint k = (bit - 8u) >> 1u;\n"
+    "        off |= ((y >> (my + k)) & 1u) << bit;\n"
+    "        off |= ((x >> (mx + k)) & 1u) << (bit + 1u);\n"
+    "    }\n"
+    "    return off;\n"
+    "}\n"
+    "kernel void detile_2d_to_linear(\n"
+    "    const device uchar *src [[buffer(0)]],\n"
+    "    device uchar *dst [[buffer(1)]],\n"
+    "    constant DetileArgs &a [[buffer(2)]],\n"
+    "    uint2 gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (gid.x >= a.elem_w || gid.y >= a.elem_h) return;\n"
+    "    uint tx = gid.x + a.tail_x, ty = a.row_start + gid.y + a.tail_y;\n"
+    "    uint blk = a.in_tail ? 0u : ((ty >> a.bh_log2) * a.pitch_blocks + (tx >> a.bw_log2));\n"
+    "    uint intra = detile_intra(a.kind, a.elog2, a.blog2, tx & ((1u << a.bw_log2) - 1u), ty & ((1u << a.bh_log2) - 1u));\n"
+    "    ulong src_off = ((ulong)blk << a.blog2) + (ulong)intra;\n"
+    "    ulong dst_off = (ulong)gid.y * (ulong)a.dst_row_bytes + ((ulong)gid.x << a.elog2);\n"
+    "    const device uchar *sptr;\n"
+    "    if (a.paged != 0u) {\n"
+    "        ulong bo = src_off + (ulong)a.page_off;\n"
+    "        const device ulong *pt = (const device ulong *)src;\n"
+    "        sptr = (const device uchar *)(pt[bo >> 16u] + (bo & 0xFFFFu));\n"
+    "    } else {\n"
+    "        sptr = src + src_off;\n"
+    "    }\n"
+    "    if (a.elog2 == 0u) dst[dst_off] = sptr[0];\n"
+    "    else if (a.elog2 == 1u) *(device ushort *)(dst + dst_off) = *(const device ushort *)sptr;\n"
+    "    else if (a.elog2 == 2u) *(device uint *)(dst + dst_off) = *(const device uint *)sptr;\n"
+    "    else if (a.elog2 == 3u) *(device uint2 *)(dst + dst_off) = *(const device uint2 *)sptr;\n"
+    "    else *(device uint4 *)(dst + dst_off) = *(const device uint4 *)sptr;\n"
+    "}\n"
+    "struct DetileJob {\n"
+    "    ulong src_gpu;\n"
+    "    uint dst_off, tile_end, tiles_x, meta, pitch_blocks, tail_x, tail_y, elem_w, elem_h, row_start, dst_row_bytes, page_off;\n"
+    "};\n"
+    "struct DetileBatchMeta { uint n_jobs, total_tiles, grid_w, _pad; };\n"
+    "kernel void detile_batch_2d_to_linear(\n"
+    "    const device DetileJob *jobs [[buffer(0)]],\n"
+    "    device uchar *dst_base [[buffer(1)]],\n"
+    "    constant DetileBatchMeta &bm [[buffer(2)]],\n"
+    "    uint2 tgid2 [[threadgroup_position_in_grid]],\n"
+    "    uint2 tid [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    uint tgid = tgid2.y * bm.grid_w + tgid2.x;\n"
+    "    if (tgid >= bm.total_tiles) return;\n"
+    "    uint lo = 0u, hi = bm.n_jobs;\n"
+    "    while (lo < hi) {\n"
+    "        uint mid = (lo + hi) >> 1u;\n"
+    "        if (jobs[mid].tile_end <= tgid) lo = mid + 1u;\n"
+    "        else hi = mid;\n"
+    "    }\n"
+    "    if (lo >= bm.n_jobs) return;\n"
+    "    const device DetileJob &a = jobs[lo];\n"
+    "    uint tile_start = (lo > 0u) ? jobs[lo - 1u].tile_end : 0u;\n"
+    "    uint local_tile = tgid - tile_start;\n"
+    "    uint gx = (local_tile % a.tiles_x) * 8u + tid.x;\n"
+    "    uint gy = (local_tile / a.tiles_x) * 8u + tid.y;\n"
+    "    if (gx >= a.elem_w || gy >= a.elem_h) return;\n"
+    "    uint meta = a.meta;\n"
+    "    uint kind = meta & 1u, elog2 = (meta >> 1u) & 7u, blog2 = (meta >> 4u) & 31u;\n"
+    "    uint bw_log2 = (meta >> 9u) & 15u, bh_log2 = (meta >> 13u) & 15u;\n"
+    "    uint in_tail = (meta >> 17u) & 1u, paged = (meta >> 18u) & 1u;\n"
+    "    uint tx = gx + a.tail_x, ty = a.row_start + gy + a.tail_y;\n"
+    "    uint blk = in_tail ? 0u : ((ty >> bh_log2) * a.pitch_blocks + (tx >> bw_log2));\n"
+    "    uint intra = detile_intra(kind, elog2, blog2, tx & ((1u << bw_log2) - 1u), ty & ((1u << bh_log2) - 1u));\n"
+    "    device uchar *dst = dst_base + (ulong)a.dst_off;\n"
+    "    ulong src_off = ((ulong)blk << blog2) + (ulong)intra;\n"
+    "    const device uchar *sptr;\n"
+    "    if (paged != 0u) {\n"
+    "        ulong bo = src_off + (ulong)a.page_off;\n"
+    "        const device ulong *pt = (const device ulong *)a.src_gpu;\n"
+    "        sptr = (const device uchar *)(pt[bo >> 16u] + (bo & 0xFFFFu));\n"
+    "    } else {\n"
+    "        sptr = (const device uchar *)a.src_gpu + src_off;\n"
+    "    }\n"
+    "    ulong dst_off = (ulong)gy * (ulong)a.dst_row_bytes + ((ulong)gx << elog2);\n"
+    "    if (elog2 == 0u) dst[dst_off] = sptr[0];\n"
+    "    else if (elog2 == 1u) *(device ushort *)(dst + dst_off) = *(const device ushort *)sptr;\n"
+    "    else if (elog2 == 2u) *(device uint *)(dst + dst_off) = *(const device uint *)sptr;\n"
+    "    else if (elog2 == 3u) *(device uint2 *)(dst + dst_off) = *(const device uint2 *)sptr;\n"
+    "    else *(device uint4 *)(dst + dst_off) = *(const device uint4 *)sptr;\n"
+    "}\n";
+
+struct detile_args {
+    uint32_t kind, elog2, blog2, bw_log2, bh_log2, in_tail;
+    uint32_t pitch_blocks, tail_x, tail_y, elem_w, elem_h, row_start, dst_row_bytes, paged, page_off;
+};
+struct detile_job {
+    u64 src_gpu;
+    uint32_t dst_off, tile_end, tiles_x, meta, pitch_blocks, tail_x, tail_y, elem_w, elem_h, row_start, dst_row_bytes, page_off;
+};
+_Static_assert(sizeof(struct detile_job) == 56, "detile_job must match MSL DetileJob (56 bytes)");
+struct detile_batch_meta { uint32_t n_jobs, total_tiles, grid_w, _pad; };
+_Static_assert(sizeof(struct detile_batch_meta) == 16, "detile_batch_meta must match MSL DetileBatchMeta (16 bytes)");
+
+static id<MTLComputePipelineState> detile_pipeline_kind(int batched)
+{
+    static id<MTLComputePipelineState> made[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_SOURCE] options:nil error:&e];
+        static NSString *names[2] = {@"detile_2d_to_linear", @"detile_batch_2d_to_linear"};
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[i]) fprintf(stderr, "macbox_metal: %s failed: %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return made[batched ? 1 : 0];
+}
+
+static u64 detile_ring_serial[16];
+static __strong id<MTLBuffer> detile_ring_buf[16];
+static u64 detile_jobs_serial[16];
+static __strong id<MTLBuffer> detile_jobs_buf[16];
+
+static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
+{
+    *out_slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (ring[i] && ser[i] <= done_serial && ring[i].length >= bytes) {
+            ser[i] = reserve_serial;
+            *out_slot = i;
+            return ring[i];
+        }
+    }
+    u64 want = (bytes + 65535ull) & ~65535ull;
+    if (want < min_bytes) want = min_bytes;
+    id<MTLBuffer> next = [device newBufferWithLength:want options:opts];
+    if (!next) return nil;
+    for (int i = 0; i < 16; i++) {
+        if (!ring[i] || ser[i] <= done_serial) {
+            if (ring[i]) unmake_resident(ring[i]);
+            make_resident(next);
+            ring[i] = next;
+            ser[i] = reserve_serial;
+            *out_slot = i;
+            break;
+        }
+    }
+    return next;
+}
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
