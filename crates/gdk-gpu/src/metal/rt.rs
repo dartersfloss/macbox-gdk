@@ -49,6 +49,17 @@ impl MetalInstanceDesc {
             user_id: user_id & 0x00FF_FFFF,
         }
     }
+
+    /// Bit-exact comparison (including float bit patterns) for static TLAS skip detection.
+    #[inline]
+    pub(crate) fn bits_eq(&self, other: &Self) -> bool {
+        self.options == other.options
+            && self.mask == other.mask
+            && self.intersection_function_table_offset == other.intersection_function_table_offset
+            && self.acceleration_structure_index == other.acceleration_structure_index
+            && self.user_id == other.user_id
+            && self.transform.iter().flatten().zip(other.transform.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
 }
 
 /// Prebuild size query result from `[MTLDevice accelerationStructureSizesWithDescriptor:]`.
@@ -227,6 +238,25 @@ impl Metal {
         unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
     }
 
+    /// Compacts an existing static (non-refittable) BLAS on `rt_queue`, returning
+    /// the smaller resident [`Blas`] when compaction saves at least 4 KiB.
+    pub(crate) fn rt_compact_blas(&self, handle: Handle, sync: bool) -> Option<Blas> {
+        let mut a = RtBuildArgs {
+            kind: 2,
+            handle,
+            flags: u64::from(sync),
+            ..Default::default()
+        };
+        if unsafe { self.bridge.call(Call::RtBuild, &mut a) } != 0 || a.ok == 0 || a.handle == 0 {
+            return None;
+        }
+        Some(Blas {
+            handle: a.handle,
+            gpu_resource_id: a.gpu_resource_id,
+            size: a.as_size,
+        })
+    }
+
     pub(crate) fn rt_build_tlas(
         &self,
         instance_buf: Handle,
@@ -345,6 +375,63 @@ mod tests {
         m.release(tlas.handle);
         m.release(blas.handle);
         m.release(ibuf.handle);
+        m.release(vbuf.handle);
+    }
+
+    #[test]
+    fn metal_blas_compaction_produces_valid_smaller_or_skipped_structure() {
+        let Some(m) = crate::metal::metal() else { return };
+        if !m.supports_raytracing() {
+            return;
+        }
+        // Build a 1024-triangle grid so compaction has real BVH slack to reclaim.
+        let mut verts: Vec<[f32; 3]> = Vec::with_capacity(1024 * 3);
+        for i in 0..1024u32 {
+            let x = (i & 31) as f32;
+            let y = (i >> 5) as f32;
+            verts.push([x, y, 2.0]);
+            verts.push([x + 0.8, y, 2.0]);
+            verts.push([x, y + 0.8, 2.0]);
+        }
+        let vbytes = verts.len() * std::mem::size_of::<[f32; 3]>();
+        let vbuf = m.new_buffer(vbytes).expect("vertex buffer");
+        // SAFETY: `vbuf.cpu` has at least `vbytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vbuf.cpu as *mut u8, vbytes);
+        }
+        let geom = RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: verts.len() as u64,
+            opaque: 1,
+            ..Default::default()
+        };
+        let blas = m.rt_build_blas(&[geom], true, false).expect("static BLAS build");
+        if let Some(compacted) = m.rt_compact_blas(blas.handle, true) {
+            assert!(compacted.size < blas.size, "compacted BLAS must be smaller");
+            assert_ne!(compacted.gpu_resource_id, 0);
+            // Verify a TLAS referencing the compacted BLAS builds cleanly.
+            let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4, 0);
+            let ibuf = m.new_buffer(128).expect("instance buffer");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const inst).cast::<u8>(),
+                    ibuf.cpu as *mut u8,
+                    std::mem::size_of::<MetalInstanceDesc>(),
+                );
+            }
+            let tlas = m
+                .rt_build_tlas(ibuf.handle, 0, 1, &[compacted.handle], &[0], true, false)
+                .expect("TLAS with compacted BLAS");
+            assert_ne!(tlas.header_gpu_va, 0);
+            m.release(tlas.header_handle);
+            m.release(tlas.handle);
+            m.release(ibuf.handle);
+            m.release(compacted.handle);
+        }
+        m.release(blas.handle);
         m.release(vbuf.handle);
     }
 

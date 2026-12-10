@@ -3482,6 +3482,7 @@ static os_unfair_lock rt_queue_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock rt_scratch_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBuffer> rt_blas_scratch = nil;
 static id<MTLBuffer> rt_tlas_scratch = nil;
+static id<MTLBuffer> rt_compact_sz_buf = nil;
 
 static id<MTLBuffer> ensure_rt_scratch(int is_tlas, u64 need)
 {
@@ -3532,6 +3533,92 @@ static NTSTATUS rt_build(void *p)
     a->ok = 0;
     if (!device || !queue || !device.supportsRaytracing || gpu_dead()) return 0;
     @autoreleasepool {
+        if (!rt_queue) {
+            pthread_mutex_lock(&submit_lock);
+            if (!rt_queue) {
+                rt_queue = [device newCommandQueue];
+                if (rt_queue && residency_rt && !residency_detach) [rt_queue addResidencySet:residency_rt];
+                if (rt_queue && residency) [rt_queue addResidencySet:residency];
+                if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
+                if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
+            }
+            if (!rt_event) rt_event = [device newSharedEvent];
+            pthread_mutex_unlock(&submit_lock);
+        }
+        if (gpu_dead()) return 0;
+        // kind == 2: compact an existing static BLAS (`a->handle`), returning a smaller
+        // resident MTLAccelerationStructure in `a->handle` / `a->as_size` when compaction
+        // reclaims at least 4 KiB (or returning `ok = 0` to keep the original).
+        if (a->kind == 2) {
+            if (!a->handle) return 0;
+            id<MTLAccelerationStructure> src_as = OBJ(a->handle);
+            if (!src_as) return 0;
+            u64 orig_sz = (u64)src_as.size;
+            int rt_err_info = error_info_level();
+            os_unfair_lock_lock(&rt_queue_lock);
+            if (!rt_compact_sz_buf) {
+                rt_compact_sz_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            }
+            id<MTLBuffer> sz_buf = rt_compact_sz_buf;
+            if (!sz_buf) { os_unfair_lock_unlock(&rt_queue_lock); return 0; }
+            *(u64 *)sz_buf.contents = 0;
+            id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
+            id<MTLCommandBuffer> qcb = new_command_buffer(bq, 1, @"rt-blas-compact-size");
+            id<MTLAccelerationStructureCommandEncoder> qenc = [qcb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) qenc.label = @"rt-blas-compact-size";
+            [qenc writeCompactedAccelerationStructureSize:src_as toBuffer:sz_buf offset:0 sizeDataType:MTLDataTypeULong];
+            [qenc endEncoding];
+            [qcb commit];
+            [qcb waitUntilCompleted];
+            u64 compact_sz = (qcb.status == MTLCommandBufferStatusCompleted) ? *(u64 *)sz_buf.contents : 0;
+            if (compact_sz == 0 || (orig_sz > 0 && compact_sz + 4096 >= orig_sz)) {
+                os_unfair_lock_unlock(&rt_queue_lock);
+                return 0;
+            }
+            id<MTLAccelerationStructure> dst_as = [device newAccelerationStructureWithSize:(NSUInteger)compact_sz];
+            if (!dst_as) { os_unfair_lock_unlock(&rt_queue_lock); return 0; }
+            make_resident_rt(dst_as);
+            commit_residency_rt();
+            id<MTLCommandBuffer> ccb = new_command_buffer(bq, 1, @"rt-blas-compact");
+            id<MTLAccelerationStructureCommandEncoder> cenc = [ccb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) cenc.label = @"rt-blas-compact";
+            [cenc copyAndCompactAccelerationStructure:src_as toAccelerationStructure:dst_as];
+            [cenc endEncoding];
+            u64 sig = 0;
+            if (rt_event) {
+                sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [ccb encodeSignalEvent:rt_event value:sig];
+            }
+            atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            [ccb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                if (_cb.status == MTLCommandBufferStatusError) {
+                    if (rt_err_info > 0) {
+                        static _Atomic u64 rcsaid;
+                        if (atomic_fetch_add(&rcsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt BLAS compact failed: code %ld, %s\n",
+                                    (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(_cb.error);
+                        }
+                    }
+                    if (rt_event && sig) bump_shared_event(rt_event, sig);
+                }
+                atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            }];
+            [ccb commit];
+            os_unfair_lock_unlock(&rt_queue_lock);
+            if (a->flags & 1) {
+                [ccb waitUntilCompleted];
+                if (ccb.status == MTLCommandBufferStatusError) {
+                    gpu_error(ccb.error);
+                    return 0;
+                }
+            }
+            a->handle = (u64)(uintptr_t)(__bridge_retained void *)dst_as;
+            a->gpu_resource_id = dst_as.gpuResourceID._impl;
+            a->as_size = compact_sz;
+            a->ok = 1;
+            return 0;
+        }
         MTLAccelerationStructureDescriptor *desc = nil;
         if (a->kind == 0) {
             const struct rt_geom_desc *geoms = (const struct rt_geom_desc *)(uintptr_t)a->geoms_ptr;
@@ -3605,20 +3692,6 @@ static NTSTATUS rt_build(void *p)
             a->header_gpu_va = hdr.gpuAddress;
             commit_residency_rt();
         }
-
-        if (!rt_queue) {
-            pthread_mutex_lock(&submit_lock);
-            if (!rt_queue) {
-                rt_queue = [device newCommandQueue];
-                if (rt_queue && residency_rt && !residency_detach) [rt_queue addResidencySet:residency_rt];
-                if (rt_queue && residency) [rt_queue addResidencySet:residency];
-                if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
-                if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
-            }
-            if (!rt_event) rt_event = [device newSharedEvent];
-            pthread_mutex_unlock(&submit_lock);
-        }
-        if (gpu_dead()) return 0;
 
         id<MTLCommandBuffer> cb = nil;
         int rt_err_info = error_info_level();
