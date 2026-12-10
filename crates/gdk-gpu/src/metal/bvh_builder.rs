@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::fx::FxHashMap as HashMap;
 
 use super::bridge::RtGeomDesc;
@@ -110,8 +110,27 @@ fn blas_budget_bytes() -> u64 {
     })
 }
 
+/// Shared lifetime lease for a Metal BLAS acceleration structure handle.
+///
+/// Held by [`BlasEntry`], cloned into every live [`TlasEntry`] referencing the
+/// BLAS, and held across out-of-lock refit/compaction calls so BLAS overwrite,
+/// compaction, or LRU eviction can never bury a standalone
+/// `MTLAccelerationStructure` while any live TLAS (including a static TLAS
+/// skipped by `MACBOX_METAL_RT_SKIP_STATIC_TLAS`) still holds its GPU address.
+#[derive(Debug)]
+struct AccelLease(Handle);
+
+impl Drop for AccelLease {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            super::memory::bury_view(self.0);
+        }
+    }
+}
+
 struct BlasEntry {
     blas: Blas,
+    lease: Arc<AccelLease>,
     refittable: bool,
     compacted: bool,
     epoch: AtomicU64,
@@ -173,13 +192,14 @@ impl TlasFingerprint {
 struct TlasEntry {
     tlas: Tlas,
     fingerprint: TlasFingerprint,
+    blas_leases: Vec<Arc<AccelLease>>,
 }
 
 static BLAS_MAP: OnceLock<RwLock<HashMap<u64, BlasEntry>>> = OnceLock::new();
 static BLAS_ALIAS: OnceLock<RwLock<HashMap<u64, u64>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, TlasEntry>>> = OnceLock::new();
-static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
-static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<Arc<AccelLease>>>> = OnceLock::new();
+static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<Arc<AccelLease>>>> = OnceLock::new();
 
 /// Selects BLAS keys to evict (oldest `last_used_tlas` first, never evicting
 /// BLASes used in the current TLAS `tlas_gen`) until `total_bytes <= target_bytes`.
@@ -789,15 +809,15 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     let perform_update = (d.inputs.flags & 2) != 0;
     let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
     if perform_update {
-        let existing_handle = blas_map()
+        let existing = blas_map()
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&d.dest_va)
             .and_then(|e| {
                 e.last_used_tlas.store(tlas_gen, Ordering::Relaxed);
-                e.refittable.then_some(e.blas.handle)
+                e.refittable.then(|| (e.blas.handle, Arc::clone(&e.lease)))
             });
-        if let Some(h) = existing_handle
+        if let Some((h, _lease)) = existing
             && m.rt_refit_blas(h, &geoms, false)
         {
             if let Some(entry) = blas_map().read().unwrap_or_else(|e| e.into_inner()).get(&d.dest_va) {
@@ -810,6 +830,7 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     }
     if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit || perform_update) {
         let new_sz = blas.size;
+        let lease = Arc::new(AccelLease(blas.handle));
         let epoch = NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
         if let Some(aliases) = BLAS_ALIAS.get() {
@@ -818,9 +839,9 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&d.dest_va);
         }
-        // Defer freeing replaced BLAS handles until after two TLAS rebuilds so
-        // no active TLAS references a freed BLAS (`Invalid Resource`) while
-        // preventing unbounded residency growth.
+        // Hold replaced BLAS leases in the two-generation ring and per-TLAS
+        // `blas_leases` so no active or static-skipped TLAS can ever reference
+        // a freed standalone BLAS (`Invalid Resource` / GPU page fault).
         let replaced = blas_map()
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -828,6 +849,7 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 d.dest_va,
                 BlasEntry {
                     blas,
+                    lease,
                     refittable: allow_refit || perform_update,
                     compacted: false,
                     epoch: AtomicU64::new(epoch),
@@ -843,7 +865,7 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 .get_or_init(|| Mutex::new(Vec::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(old.blas.handle);
+                .push(old.lease);
         }
     }
     BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -897,7 +919,8 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         } = &mut *scratch;
         let mut matched_insts = 0u64;
         let budget = blas_budget_bytes();
-        let mut compact_candidates: Vec<(u64, Handle, u64)> = Vec::new();
+        let mut blas_leases: Vec<Arc<AccelLease>> = Vec::new();
+        let mut compact_candidates: Vec<(u64, Handle, u64, Arc<AccelLease>)> = Vec::new();
         let (need_count_evict, need_byte_evict) = {
             let cur_bytes = BLAS_TOTAL_BYTES.load(Ordering::Relaxed);
             let want_compact = blas_compact_enabled() && cur_bytes >= (budget * 3) / 4;
@@ -924,15 +947,16 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                     && !entry.compacted
                     && blas.size >= (64 << 10)
                     && compact_candidates.len() < 8
-                    && !compact_candidates.iter().any(|&(va, _, _)| va == resolved_va)
+                    && !compact_candidates.iter().any(|&(va, _, _, _)| va == resolved_va)
                 {
-                    compact_candidates.push((resolved_va, blas.handle, ep));
+                    compact_candidates.push((resolved_va, blas.handle, ep, Arc::clone(&entry.lease)));
                 }
                 matched_insts += 1;
                 let idx = *blas_index.entry(blas.handle).or_insert_with(|| {
                     let id = blas_handles.len() as u32;
                     blas_handles.push(blas.handle);
                     blas_handle_epochs.push((blas.handle, ep));
+                    blas_leases.push(Arc::clone(&entry.lease));
                     id
                 });
                 let inst_flags = (inst.contrib_and_flags >> 24) & 0xF;
@@ -952,37 +976,46 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         // VRAM-gated static BLAS compaction: reclaim 40-50% VRAM on large static
         // BLASes once total BLAS memory reaches 75% of budget (capped at 8/build).
         if !compact_candidates.is_empty() {
-            let mut retired = Vec::new();
-            for (va, orig_h, orig_ep) in compact_candidates {
+            let mut retired: Vec<Arc<AccelLease>> = Vec::new();
+            for (va, orig_h, orig_ep, _orig_lease) in compact_candidates {
                 let compacted = m.rt_compact_blas(orig_h, false);
-                let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = map.get_mut(&va)
-                    && entry.blas.handle == orig_h
-                    && entry.epoch.load(Ordering::Acquire) == orig_ep
+                let mut discard_compacted: Option<Handle> = None;
                 {
-                    entry.compacted = true;
-                    if let Some(new_blas) = compacted {
-                        let old_sz = entry.blas.size;
-                        let new_sz = new_blas.size;
-                        let new_h = new_blas.handle;
-                        let new_ep = NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
-                        let old_h = std::mem::replace(&mut entry.blas, new_blas).handle;
-                        entry.epoch.store(new_ep, Ordering::Release);
-                        BLAS_TOTAL_BYTES
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                                Some(cur.saturating_sub(old_sz).saturating_add(new_sz))
-                            })
-                            .ok();
-                        BLAS_COMPACTED.fetch_add(1, Ordering::Relaxed);
-                        retired.push(old_h);
-                        // Update this TLAS's handle table so it immediately uses the compacted BLAS.
-                        if let Some(&idx) = blas_index.get(&orig_h) {
-                            blas_handles[idx as usize] = new_h;
-                            blas_handle_epochs[idx as usize] = (new_h, new_ep);
+                    let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = map.get_mut(&va)
+                        && entry.blas.handle == orig_h
+                        && entry.epoch.load(Ordering::Acquire) == orig_ep
+                    {
+                        entry.compacted = true;
+                        if let Some(new_blas) = compacted {
+                            let old_sz = entry.blas.size;
+                            let new_sz = new_blas.size;
+                            let new_h = new_blas.handle;
+                            let new_lease = Arc::new(AccelLease(new_h));
+                            let new_ep = NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
+                            entry.blas = new_blas;
+                            let old_lease = std::mem::replace(&mut entry.lease, Arc::clone(&new_lease));
+                            entry.epoch.store(new_ep, Ordering::Release);
+                            BLAS_TOTAL_BYTES
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                    Some(cur.saturating_sub(old_sz).saturating_add(new_sz))
+                                })
+                                .ok();
+                            BLAS_COMPACTED.fetch_add(1, Ordering::Relaxed);
+                            retired.push(old_lease);
+                            // Update this TLAS's handle + lease tables so it immediately uses the compacted BLAS.
+                            if let Some(&idx) = blas_index.get(&orig_h) {
+                                blas_handles[idx as usize] = new_h;
+                                blas_handle_epochs[idx as usize] = (new_h, new_ep);
+                                blas_leases[idx as usize] = new_lease;
+                            }
                         }
+                    } else if let Some(new_blas) = compacted {
+                        discard_compacted = Some(new_blas.handle);
                     }
-                } else if let Some(new_blas) = compacted {
-                    super::memory::bury_view(new_blas.handle);
+                }
+                if let Some(h) = discard_compacted {
+                    super::memory::bury_view(h);
                 }
             }
             if !retired.is_empty() {
@@ -993,18 +1026,20 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                     .extend(retired);
             }
         }
-        // Evict stale BLASes unreferenced for >400 TLAS builds (~20s) when
-        // the map grows past 768 entries, OR proactively evict oldest unused
-        // BLASes down to 80% of budget whenever `BLAS_TOTAL_BYTES` exceeds cap.
+        // Evict stale unleased BLASes unreferenced for >400 TLAS builds (~20s)
+        // when the map grows past 768 entries, OR proactively evict oldest
+        // unleased BLASes down to 80% of budget whenever `BLAS_TOTAL_BYTES`
+        // exceeds cap. Filtering `Arc::strong_count(&e.lease) == 1` preserves
+        // BLASes still leased by the current or any other live/static TLAS.
         if need_count_evict || need_byte_evict {
-            let mut evicted = Vec::new();
+            let mut evicted: Vec<Arc<AccelLease>> = Vec::new();
             let mut freed_bytes = 0u64;
             let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
             if need_count_evict {
                 let cutoff = tlas_gen - 400;
                 map.retain(|_, e| {
-                    if e.last_used_tlas.load(Ordering::Relaxed) < cutoff {
-                        evicted.push(e.blas.handle);
+                    if e.last_used_tlas.load(Ordering::Relaxed) < cutoff && Arc::strong_count(&e.lease) == 1 {
+                        evicted.push(Arc::clone(&e.lease));
                         freed_bytes = freed_bytes.saturating_add(e.blas.size);
                         false
                     } else {
@@ -1017,11 +1052,12 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 let target = (budget * 4) / 5;
                 let snapshot: Vec<(u64, u64, u64)> = map
                     .iter()
+                    .filter(|(_, e)| Arc::strong_count(&e.lease) == 1)
                     .map(|(&va, e)| (va, e.last_used_tlas.load(Ordering::Relaxed), e.blas.size))
                     .collect();
                 for va in select_evictable_blases(&snapshot, tlas_gen, remaining, target) {
                     if let Some(e) = map.remove(&va) {
-                        evicted.push(e.blas.handle);
+                        evicted.push(e.lease);
                         freed_bytes = freed_bytes.saturating_add(e.blas.size);
                     }
                 }
@@ -1091,29 +1127,32 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                     blas_handle_epochs: blas_handle_epochs.clone(),
                     contribs: instance_contribs.clone(),
                 },
+                blas_leases,
             };
-            if let Some(old) = tlas_map()
+            let replaced_tlas = tlas_map()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(d.dest_va, entry)
-            {
+                .insert(d.dest_va, entry);
+            let mut old_tlas_leases = Vec::new();
+            if let Some(old) = replaced_tlas {
                 super::memory::bury_view(old.tlas.header_handle);
                 super::memory::bury_view(old.tlas.handle);
+                old_tlas_leases = old.blas_leases;
             }
             // Advance the two-generation BLAS retirement ring now that a new TLAS
-            // has been built against the current BLAS_MAP.
+            // has been built against the current BLAS_MAP. Any lease still cloned
+            // into another live `TlasEntry` stays alive until that TLAS updates.
             let prev = RETIRED_BLAS_PREV.get_or_init(|| Mutex::new(Vec::new()));
             let curr = RETIRED_BLAS_CURR.get_or_init(|| Mutex::new(Vec::new()));
-            let mut to_bury = Vec::new();
+            let mut to_drop = Vec::new();
             {
                 let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
                 let mut c = curr.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::swap(&mut *p, &mut to_bury);
+                c.extend(old_tlas_leases);
+                std::mem::swap(&mut *p, &mut to_drop);
                 std::mem::swap(&mut *p, &mut *c);
             }
-            for h in to_bury {
-                super::memory::bury_view(h);
-            }
+            drop(to_drop);
         }
     });
     TLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1203,5 +1242,40 @@ mod tests {
         // total=2200, target=1500 -> evict oldest (0x2000: 400) then (0x3000: 400) -> 1400 <= 1500.
         let picked = select_evictable_blases(&entries, 100, 2200, 1500);
         assert_eq!(picked, vec![0x2000, 0x3000]);
+    }
+
+    #[test]
+    fn accel_lease_keeps_blas_alive_while_referenced_by_tlas() {
+        let lease = Arc::new(AccelLease(0));
+        let weak = Arc::downgrade(&lease);
+        let blas_entry = BlasEntry {
+            blas: Blas { handle: 0, gpu_resource_id: 0, size: 4096 },
+            lease: Arc::clone(&lease),
+            refittable: false,
+            compacted: false,
+            epoch: AtomicU64::new(1),
+            last_used_tlas: AtomicU64::new(1),
+        };
+        let tlas_entry = TlasEntry {
+            tlas: Tlas { handle: 0, header_handle: 0, header_gpu_va: 0, gpu_resource_id: 0, size: 1024 },
+            fingerprint: TlasFingerprint {
+                hash: 0,
+                insts: Vec::new(),
+                blas_handle_epochs: Vec::new(),
+                contribs: Vec::new(),
+            },
+            blas_leases: vec![Arc::clone(&blas_entry.lease)],
+        };
+        drop(lease);
+        // Live TLAS holds a lease -> strong_count == 2 so eviction skips it.
+        assert_eq!(Arc::strong_count(&blas_entry.lease), 2);
+        // Overwriting/compacting/evicting `BlasEntry` (and flushing the 2-gen ring)
+        // must keep the handle alive while `TlasEntry` still references it.
+        let mut ring_prev = vec![blas_entry.lease];
+        ring_prev.clear();
+        assert!(weak.upgrade().is_some(), "AccelLease must stay alive while TlasEntry references it");
+        // Replacing/dropping the `TlasEntry` releases the final lease.
+        drop(tlas_entry);
+        assert!(weak.upgrade().is_none(), "AccelLease must drop once all TlasEntry references are gone");
     }
 }
