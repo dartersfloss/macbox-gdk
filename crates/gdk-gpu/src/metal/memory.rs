@@ -1270,13 +1270,15 @@ pub(crate) fn translate_single_wrap(va: u64, len: u64) -> Option<Place> {
 /// detiling (`MACBOX_METAL_GPU_DETILE_PAGED=1`). Populates `out_pages` with
 /// one 64-bit `MTLBuffer.gpuAddress` per 64 KiB virtual page covering
 /// `[va, va + len)` under a single `WRAPS.read()` hold, never allocating new
-/// wraps or spans. Returns `true`, ensures residency, and pins every
+/// wraps or spans. `va` must be 16-byte aligned: a GPU detile element is at
+/// most 16 bytes, so it cannot straddle two unrelated 64 KiB buffers. Returns
+/// `true`, ensures residency, and pins every
 /// referenced wrap (when called inside [`collecting`]) only if every 64 KiB
 /// page is wholly covered by an existing 16-byte-aligned wrap; otherwise
 /// clears `out_pages` and returns `false` with zero pins added.
 pub(crate) fn translate_paged_wraps(va: u64, len: u64, out_pages: &mut Vec<u64>) -> bool {
     out_pages.clear();
-    if va == 0 || len == 0 {
+    if va == 0 || len == 0 || (va & 15) != 0 {
         return false;
     }
     const PAGE: usize = 1 << 16;
@@ -3818,6 +3820,33 @@ mod tests {
         assert_ne!(pages[1], 0);
         assert_eq!(pages[0] & 15, 0);
         assert_eq!(pages[1] & 15, 0);
+
+        // The detile shader reads up to 16 bytes at once. An unaligned
+        // start can place one element across two unrelated GPU buffers.
+        use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 128, height: 128, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S,
+        }).unwrap();
+        let last = layout.offset(0, 127, 127, 0).unwrap() as usize;
+        assert_eq!(last, PAGE - 4);
+        assert!((1 + last) % PAGE + 4 > PAGE, "an element crosses the page boundary");
+        for offset in [1, 2, 7, 8, 15] {
+            pages.push(1); // Failed calls must clear any previous output.
+            let (ok, pins) = collecting(|| {
+                translate_paged_wraps((base + offset) as u64, PAGE as u64, &mut pages)
+            });
+            assert!(!ok, "unaligned start {offset} must use staged detiling");
+            assert!(pages.is_empty());
+            assert!(pins.wrap_ids.is_empty());
+        }
+        let (ok, pins) = collecting(|| {
+            translate_paged_wraps((base + 16) as u64, PAGE as u64, &mut pages)
+        });
+        assert!(ok, "a 16-byte-aligned multi-page range must still resolve");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pins.wrap_ids.len(), 2);
 
         // Spanning into unwrapped page 2 must fail cleanly with zero pins added.
         let (ok_gap, pins_gap) = collecting(|| translate_paged_wraps(base as u64, (2 * PAGE + 64) as u64, &mut pages));

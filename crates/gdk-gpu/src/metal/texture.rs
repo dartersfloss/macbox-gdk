@@ -4243,6 +4243,59 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_multi_wrap_texture_uses_staging_and_uploads_correctly() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED unaligned_multi_wrap_texture_uses_staging_and_uploads_correctly: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        const ROW: usize = 128 * 4;
+        let res = crate::resource::test_texture(128, 128, 28, 0x109);
+        let (_, desc) = crate::resource::texture_memory(res).expect("texture desc");
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        assert_eq!(layout.size as usize, PAGE);
+        // SAFETY: fresh committed memory for two synthetic pages.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!mem.is_null());
+        let expected: Vec<u8> = (0..PAGE).map(|i| (i.wrapping_mul(41) ^ (i >> 7)) as u8).collect();
+        // SAFETY: the unaligned slice is entirely inside the allocation.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(mem.add(1), PAGE) };
+        layout.tile(tiled, 0, 0, &expected, ROW, PAGE).unwrap();
+        super::super::memory::wrap(mem as usize, PAGE);
+        super::super::memory::wrap(mem as usize + PAGE, PAGE);
+        let tex = make(mem as usize + 1, &desc, 0, 0).expect("texture");
+        let mut cmds = Vec::new();
+        let mut batch = StagingBatch::default();
+        tex.detile_dirty_inner(false, false, &[], &[], 2, &mut cmds, &mut batch, None, None, true);
+        assert_eq!(cmds.len(), 1);
+        if gpu_detile_enabled() {
+            let UploadCmd::Detile(args) = &cmds[0] else { panic!("expected GPU detile") };
+            assert!(!args.paged && args.src_va == 0, "unaligned source must be staged");
+        }
+        let staging = batch.finish().expect("staging allocation");
+        // SAFETY: a fresh writable output page.
+        let out = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!out.is_null());
+        let wrapped = m.wrap(out, PAGE).expect("output wrap");
+        let mut stream = Stream::default();
+        for cmd in cmds { cmd.emit(&mut stream); }
+        stream.download(tex.handle, 0, 0, [0; 3], [128, 128, 1], wrapped.handle, 0, ROW as u64, PAGE as u64);
+        let errors = m.errors();
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the GPU has completed the output write.
+        assert_eq!(unsafe { std::slice::from_raw_parts(out, PAGE) }, expected);
+        drop(staging);
+        drop(tex);
+        m.release(wrapped.handle);
+        super::super::memory::unwrap(mem as usize + PAGE, 0);
+        super::super::memory::unwrap(mem as usize, 0);
+        // SAFETY: our allocations, no longer in use by the GPU.
+        unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE); VirtualFree(mem.cast(), 0, MEM_RELEASE); }
+    }
+
+    #[test]
     fn bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails() {
         let name = "bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails";
         let Some(m) = super::super::metal() else {
