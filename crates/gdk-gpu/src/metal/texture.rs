@@ -1027,6 +1027,78 @@ impl UploadCmd {
             UploadCmd::Detile(a) => a.dst_row_bytes.saturating_mul(u64::from(a.elem_h)),
         }
     }
+
+    fn is_zero_copy(&self) -> bool {
+        matches!(self, UploadCmd::Detile(a) if a.src_va != 0 || a.paged)
+    }
+}
+
+/// Prepared texture uploads from Phase 2 (`refresh_viewed_prepared` /
+/// `refresh_untried_prepared`), built entirely outside `BUILDING.read()` so
+/// parallel Rayon detiling never deadlocks against `descriptor::metal`'s
+/// Rayon `BUILDING.read()` workers or `BUILDING.write()` unmappers.
+///
+/// `queue::upload_viewed` validates [`PreparedUploads::zc_pins_valid`] once
+/// under `BUILDING.read()` before emitting commands and calling
+/// `enqueue_submit`; on the rare concurrent-unmap race it drops
+/// `BUILDING.read()` and runs [`PreparedUploads::fallback_zero_copy_to_staged`].
+pub(crate) struct PreparedUploads {
+    unmap_epoch: u64,
+    cmds: Vec<UploadCmd>,
+    staging: Vec<Staging>,
+    zc_textures: Vec<Arc<MetalTexture>>,
+}
+
+impl PreparedUploads {
+    fn empty() -> Self {
+        Self {
+            unmap_epoch: 0,
+            cmds: Vec::new(),
+            staging: Vec::new(),
+            zc_textures: Vec::new(),
+        }
+    }
+
+    /// True if every zero-copy title-wrap pin captured during Phase 2 is still
+    /// live in `memory::WRAPS`. Caller must hold `memory::BUILDING.read()`.
+    pub(crate) fn zc_pins_valid(&self) -> bool {
+        if self.zc_textures.is_empty() {
+            return true;
+        }
+        self.staging.iter().all(|s| super::memory::pins_valid(&s._pins, self.unmap_epoch))
+    }
+
+    /// Drops zero-copy `DetileUpload` commands and their pins (keeping all
+    /// already-staged commands and staging chunks intact) and re-uploads only
+    /// the affected textures strictly through staging buffers. Must be called
+    /// without holding `memory::BUILDING.read()`.
+    pub(crate) fn fallback_zero_copy_to_staged(&mut self) {
+        self.cmds.retain(|c| !c.is_zero_copy());
+        for s in &mut self.staging {
+            s._pins.clear();
+        }
+        let textures = std::mem::take(&mut self.zc_textures);
+        if !textures.is_empty() {
+            let mut batch = StagingBatch::default();
+            for tex in textures {
+                tex.reupload_staged(&mut self.cmds, &mut batch);
+            }
+            if let Some(s) = batch.finish() {
+                self.staging.push(s);
+            }
+        }
+        self.unmap_epoch = super::memory::epochs().0;
+    }
+
+    /// Emits all prepared upload commands into `stream` and returns the
+    /// `Staging` guards that keep staging chunks and wrap pins alive until GPU
+    /// completion.
+    pub(crate) fn emit_all(self, stream: &mut Stream) -> Vec<Staging> {
+        for c in self.cmds {
+            c.emit(stream);
+        }
+        self.staging
+    }
 }
 
 /// GPU compute-shader detiling (`MACBOX_METAL_GPU_DETILE`, on by default;
@@ -1418,11 +1490,12 @@ pub(crate) fn take_stale_binds() -> u64 {
 }
 
 /// Uploads what changed of the CPU-fed textures mid-frame `sync_heaps` bound
-/// and queued ([`add_slot`]).
-pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+/// and queued ([`add_slot`]), returning prepared commands/pins for validation
+/// under `BUILDING.read()` in `queue::upload_viewed`.
+pub(crate) fn refresh_untried_prepared(frame: u64) -> PreparedUploads {
     let todo = drain_untried();
     if todo.is_empty() {
-        return Vec::new();
+        return PreparedUploads::empty();
     }
     let filtered: Vec<Arc<MetalTexture>> = todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed)).collect();
     let stale = filtered
@@ -1431,23 +1504,25 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         .count();
     STALE_BINDS.fetch_add(stale as u64, Ordering::Relaxed);
     if filtered.is_empty() {
-        return Vec::new();
+        return PreparedUploads::empty();
     }
     let work = take_dirty_batch(frame, filtered, false, false);
     if work.is_empty() {
-        return Vec::new();
+        return PreparedUploads::empty();
     }
+    let (unmap_epoch, _) = super::memory::epochs();
     if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 12));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, dw) in work.iter().enumerate() {
             buckets[i % workers].push(dw);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
+        let results: Vec<(Vec<UploadCmd>, Option<Staging>, Vec<Arc<MetalTexture>>)> = buckets
             .into_par_iter()
             .map(|slice| {
                 let mut cmds = Vec::new();
                 let mut batch = StagingBatch::default();
+                let mut zc_textures = Vec::new();
                 crate::watch::with_metal_physical_guard(|phys_map| {
                     let ranges: Vec<(usize, usize)> = slice
                         .iter()
@@ -1464,36 +1539,53 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                         .collect();
                     let all_wraps = super::memory::wrapped_spans_batch(&ranges);
                     for (dw, wraps) in slice.into_iter().zip(all_wraps) {
+                        let before = cmds.len();
                         dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
+                        if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
+                            zc_textures.push(dw.tex.clone());
+                        }
                     }
                 });
-                (cmds, batch.finish())
+                (cmds, batch.finish(), zc_textures)
             })
             .collect();
+        let mut all_cmds = Vec::new();
         let mut stagings = Vec::new();
-        for (cmds, staging) in results {
-            for c in cmds {
-                c.emit(stream);
-            }
+        let mut all_zc = Vec::new();
+        for (cmds, staging, zc) in results {
+            all_cmds.extend(cmds);
             if let Some(s) = staging {
                 stagings.push(s);
             }
+            all_zc.extend(zc);
         }
-        stagings
+        PreparedUploads { unmap_epoch, cmds: all_cmds, staging: stagings, zc_textures: all_zc }
     } else {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
+        let mut zc_textures = Vec::new();
         for dw in &work {
+            let before = cmds.len();
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
+            if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
+                zc_textures.push(dw.tex.clone());
+            }
         }
-        for c in cmds {
-            c.emit(stream);
+        PreparedUploads {
+            unmap_epoch,
+            cmds,
+            staging: batch.finish().into_iter().collect(),
+            zc_textures,
         }
-        batch.finish().into_iter().collect()
     }
 }
 
-pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+#[cfg(test)]
+pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    refresh_untried_prepared(frame).emit_all(stream)
+}
+
+pub(crate) fn refresh_viewed_prepared(frame: u64) -> PreparedUploads {
     let timed = super::queue::stats_timing_on();
     // Drain newly-bound / mip-upgraded textures directly into `out` so fast
     // read-only `VIEWED` scans never miss an `UNTRIED` / `needs_mip_upload` update.
@@ -1507,7 +1599,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             viewed.extend(new_viewed.into_iter().map(|tex| ViewedEntry { tex, bit: AtomicU32::new(u32::MAX) }));
         }
         if viewed.is_empty() && initial_untried.is_empty() {
-            return Vec::new();
+            return PreparedUploads::empty();
         }
         let mut out = std::mem::take(&mut initial_untried);
         let mut detach = Vec::new();
@@ -1589,7 +1681,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() && initial_untried.is_empty() {
-            return Vec::new();
+            return PreparedUploads::empty();
         }
         let mut out = std::mem::take(&mut initial_untried);
         let mut untracked_indices = Vec::new();
@@ -1677,11 +1769,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         UP_WORK_N.fetch_add(work.len() as u64, Ordering::Relaxed);
     }
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
-    // zero `watch` locks held.
+    // zero `watch` or `BUILDING` locks held.
     let t_detile = timed.then(std::time::Instant::now);
     let out = if work.is_empty() {
-        Vec::new()
+        PreparedUploads::empty()
     } else if work.len() >= 2 {
+        let (unmap_epoch, _) = super::memory::epochs();
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 12));
         // LPT greedy bin-packing by estimated dirty bytes so large new streams
         // and multi-page updates balance evenly across workers (instead of
@@ -1714,12 +1807,13 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             buckets[best].push(&work[idx]);
             loads[best] = loads[best].saturating_add(weight);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>, u64)> = buckets
+        let results: Vec<(Vec<UploadCmd>, Option<Staging>, Vec<Arc<MetalTexture>>, u64)> = buckets
             .into_par_iter()
             .zip(loads.into_par_iter())
             .map(|(slice, est_load)| {
                 let mut cmds = Vec::new();
                 let mut batch = StagingBatch::with_hint(est_load);
+                let mut zc_textures = Vec::new();
                 let mut false_dirty = 0u64;
                 crate::watch::with_metal_physical_guard(|phys_map| {
                     let ranges: Vec<(usize, usize)> = slice
@@ -1741,37 +1835,44 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                         dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
                         if cmds.len() == before {
                             false_dirty += 1;
+                        } else if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
+                            zc_textures.push(dw.tex.clone());
                         }
                     }
                 });
-                (cmds, batch.finish(), false_dirty)
+                (cmds, batch.finish(), zc_textures, false_dirty)
             })
             .collect();
+        let mut all_cmds = Vec::new();
         let mut stagings = Vec::new();
-        for (cmds, staging, false_dirty) in results {
+        let mut all_zc = Vec::new();
+        for (cmds, staging, zc, false_dirty) in results {
             if timed {
                 UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
                 UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
                 let b: u64 = cmds.iter().map(UploadCmd::bytes).sum();
                 UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
             }
-            for c in cmds {
-                c.emit(stream);
-            }
+            all_cmds.extend(cmds);
             if let Some(s) = staging {
                 stagings.push(s);
             }
+            all_zc.extend(zc);
         }
-        stagings
+        PreparedUploads { unmap_epoch, cmds: all_cmds, staging: stagings, zc_textures: all_zc }
     } else {
+        let (unmap_epoch, _) = super::memory::epochs();
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
+        let mut zc_textures = Vec::new();
         let mut false_dirty = 0u64;
         for dw in &work {
             let before = cmds.len();
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
             if cmds.len() == before {
                 false_dirty += 1;
+            } else if cmds[before..].iter().any(UploadCmd::is_zero_copy) {
+                zc_textures.push(dw.tex.clone());
             }
         }
         if timed {
@@ -1780,15 +1881,22 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             let b: u64 = cmds.iter().map(UploadCmd::bytes).sum();
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
-        for c in cmds {
-            c.emit(stream);
+        PreparedUploads {
+            unmap_epoch,
+            cmds,
+            staging: batch.finish().into_iter().collect(),
+            zc_textures,
         }
-        batch.finish().into_iter().collect()
     };
     if let Some(t0) = t_detile {
         UP_DETILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    refresh_viewed_prepared(frame).emit_all(stream)
 }
 
 #[cfg(test)]
@@ -3221,6 +3329,22 @@ impl MetalTexture {
         self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None, None, true);
     }
 
+    /// Re-uploads every viewed subresource strictly through staging buffers
+    /// (`allow_zero_copy = false`) when a concurrent `unwrap` invalidated a
+    /// zero-copy title-wrap pin between Phase 2 and `BUILDING.read()`.
+    fn reupload_staged(&self, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+        if self.uploading.swap(true, Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.hashes.fill(0);
+            st.page_hashes.clear();
+        }
+        let sum = self.sum.load(Ordering::Relaxed);
+        self.detile_dirty_inner(false, false, &[], &[], sum, cmds, batch, None, None, false);
+    }
+
     fn detile_dirty_with_map(
         &self,
         dw: &DirtyWork,
@@ -4566,5 +4690,83 @@ mod tests {
         assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Bytes(20 << 30)), Some(20 << 30));
         assert_eq!(pressure_threshold_bytes(0, BudgetEnv::Bytes(18 << 30)), Some(18 << 30));
         assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Disabled), None);
+    }
+
+    #[test]
+    fn zero_copy_fallback_reuploads_staged_after_concurrent_unwrap() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED zero_copy_fallback_reuploads_staged_after_concurrent_unwrap: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        const ROW: usize = 128 * 4;
+        let res = crate::resource::test_texture(128, 128, 28, 0x109);
+        let (_, desc) = crate::resource::texture_memory(res).expect("texture desc");
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        assert_eq!(layout.size as usize, PAGE);
+        // SAFETY: fresh committed page owned by this test.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!mem.is_null());
+        let expected: Vec<u8> = (0..PAGE).map(|i| (i.wrapping_mul(29) ^ (i >> 5)) as u8).collect();
+        // SAFETY: full committed page.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(mem, PAGE) };
+        layout.tile(tiled, 0, 0, &expected, ROW, PAGE).unwrap();
+        super::super::memory::wrap(mem as usize, PAGE);
+        let tex = Arc::new(make(mem as usize, &desc, 0, 0).expect("texture"));
+
+        let (unmap_epoch, _) = super::super::memory::epochs();
+        let mut cmds = Vec::new();
+        let mut batch = StagingBatch::default();
+        tex.detile_dirty_inner(false, false, &[], &[], 2, &mut cmds, &mut batch, None, None, true);
+        let zc_textures = if cmds.iter().any(UploadCmd::is_zero_copy) { vec![tex.clone()] } else { Vec::new() };
+        let mut prepared = PreparedUploads {
+            unmap_epoch,
+            cmds,
+            staging: batch.finish().into_iter().collect(),
+            zc_textures,
+        };
+        if gpu_detile_enabled() {
+            assert!(!prepared.zc_textures.is_empty(), "single-wrap texture should take zero-copy path");
+            {
+                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                assert!(prepared.zc_pins_valid(), "pins must be valid before unwrap");
+            }
+            // Simulate concurrent title unwrap before `BUILDING.read()` in `upload_viewed`.
+            super::super::memory::unwrap(mem as usize, 0);
+            {
+                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                assert!(!prepared.zc_pins_valid(), "unwrap must invalidate zero-copy pins");
+            }
+            prepared.fallback_zero_copy_to_staged();
+            assert!(prepared.zc_textures.is_empty());
+            assert!(prepared.cmds.iter().all(|c| !c.is_zero_copy()), "fallback must drop all zero-copy commands");
+            assert!(prepared.staging.iter().all(|s| s._pins.is_empty()), "fallback must clear dead pins");
+            {
+                let _b = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                assert!(prepared.zc_pins_valid(), "staged fallback must validate cleanly");
+            }
+        } else {
+            super::super::memory::unwrap(mem as usize, 0);
+        }
+
+        // Submit the fallback stream and verify byte-for-byte upload correctness with 0 GPU errors.
+        let mut stream = Stream::default();
+        let staging = prepared.emit_all(&mut stream);
+        // SAFETY: fresh writable output page.
+        let out = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!out.is_null());
+        let wrapped = m.wrap(out, PAGE).expect("output wrap");
+        stream.download(tex.handle, 0, 0, [0; 3], [128, 128, 1], wrapped.handle, 0, ROW as u64, PAGE as u64);
+        let errors = m.errors();
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: GPU finished writing `out`.
+        assert_eq!(unsafe { std::slice::from_raw_parts(out, PAGE) }, expected);
+        drop(staging);
+        drop(tex);
+        m.release(wrapped.handle);
+        // SAFETY: our allocations, no longer in use by the GPU.
+        unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE); VirtualFree(mem.cast(), 0, MEM_RELEASE); }
     }
 }

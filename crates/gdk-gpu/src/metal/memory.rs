@@ -534,6 +534,38 @@ pub(crate) fn segment_valid(pins: &Pins, unmap_epoch: u64, grow_epoch: u64) -> b
     true
 }
 
+/// Returns `true` if every wrap/span recorded in `pins` at or after
+/// `unmap_epoch` is still live (not removed/replaced in `REMOVED_RING`).
+/// Callers must hold `BUILDING.read()` so no concurrent `unwrap` /
+/// `evict_cold_spans` can remove a pinned wrap between this check and
+/// `queue::enqueue_submit`.
+pub(crate) fn pins_valid(pins: &[Pins], unmap_epoch: u64) -> bool {
+    if pins.is_empty() {
+        return true;
+    }
+    if unmap_epoch == 0 {
+        return false;
+    }
+    let cur = UNMAP_EPOCH.load(Ordering::Acquire);
+    if cur == unmap_epoch {
+        return true;
+    }
+    if cur.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    let ring = REMOVED_RING.read().unwrap_or_else(|e| e.into_inner());
+    if ring.epoch.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    for e in (unmap_epoch + 1)..=ring.epoch {
+        let (ep, wid) = ring.entries[(e as usize) & (REMOVED_RING_LEN - 1)];
+        if ep != e || pins.iter().any(|p| p.wrap_ids.contains(&wid)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
 /// offset from the wrap's start (`wrap_offset`, matching `pages::Table` pairs),
 /// its GPU address, and the bytes left in the wrap from it.

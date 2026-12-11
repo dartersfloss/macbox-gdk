@@ -683,22 +683,33 @@ fn upload_viewed() {
         return;
     }
     let started = std::time::Instant::now();
-    // Hold `BUILDING.read` across texture refresh AND `enqueue_submit` so any
-    // concurrent `unwrap` / `unwrap_deferred` (which takes `BUILDING.write`
-    // before draining or sampling `pending_token`) waits for zero-copy GPU
-    // detile uploads referencing wrapped title memory.
-    let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-    let mut uploads = super::Stream::default();
-    let mut staging = if full {
-        super::texture::refresh_viewed(frame, &mut uploads)
+    let mut prepared = if full {
+        super::texture::refresh_viewed_prepared(frame)
     } else {
-        super::texture::refresh_untried(frame, &mut uploads)
+        super::texture::refresh_untried_prepared(frame)
     };
-    // Hold `BUILDING.read` across `take_late` and `enqueue_submit` so any
-    // concurrent `unwrap` / `unwrap_deferred` / `evict_cold_spans` taking
-    // `BUILDING.write` before sampling `pending_token()` always drains after
-    // these late descriptor blits are enqueued.
-    let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+    // Hold `BUILDING.read` only AFTER Phase 2 detiling (never across `refresh_*`,
+    // which runs on the global Rayon pool alongside `descriptor::metal` workers
+    // taking `BUILDING.read` and would deadlock against a waiting `BUILDING.write`
+    // on writer-preferring RwLocks). Validate zero-copy title-wrap pins under this
+    // single `BUILDING.read` guard before emitting commands and calling
+    // `enqueue_submit`; on the rare concurrent-unmap race, drop `BUILDING.read`,
+    // re-upload only the affected zero-copy textures via staging, and re-acquire.
+    let mut uploads = super::Stream::default();
+    let mut staging;
+    let _building = {
+        let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        if prepared.zc_pins_valid() {
+            staging = prepared.emit_all(&mut uploads);
+            guard
+        } else {
+            drop(guard);
+            prepared.fallback_zero_copy_to_staged();
+            let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            staging = prepared.emit_all(&mut uploads);
+            guard
+        }
+    };
     staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
@@ -1195,5 +1206,33 @@ mod tests {
 
         owed.pop_front();
         assert!(can_pay_immediately(&owed, 5, 5));
+    }
+
+    #[test]
+    fn upload_viewed_does_not_deadlock_against_building_writer_and_rayon_readers() {
+        use rayon::prelude::*;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let stop_r = stop.clone();
+        let writer = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Relaxed) {
+                let _w = super::super::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+                std::hint::spin_loop();
+            }
+        });
+        let rayon_readers = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                (0..16usize).into_par_iter().for_each(|_| {
+                    let _r = super::super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                });
+            }
+        });
+        for _ in 0..128 {
+            state().refreshed = u64::MAX;
+            upload_viewed();
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread");
+        rayon_readers.join().expect("rayon reader thread");
     }
 }
