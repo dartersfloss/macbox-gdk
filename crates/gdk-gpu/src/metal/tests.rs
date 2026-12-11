@@ -4637,3 +4637,105 @@ fn gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit() {
         drop(pt_mem);
     }
 }
+
+#[test]
+fn gpu_detile_mips_and_partial_rows_match_cpu() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_mips_and_partial_rows_match_cpu") else { return };
+    const PAGE: usize = 1 << 16;
+    const MIPS: u32 = 8;
+    for (mtl_format, element_bytes, block, width, height) in [
+        (format::mtl::R8_UNORM, 1u32, 1u32, 129u32, 65u32),
+        (format::mtl::RG8_UNORM, 2, 1, 129, 65),
+        (format::mtl::RGBA8_UNORM, 4, 1, 129, 65),
+        (format::mtl::RGBA16_FLOAT, 8, 1, 129, 65),
+        (format::mtl::RGBA32_FLOAT, 16, 1, 129, 65),
+        (format::mtl::BC1_RGBA, 8, 4, 132, 68),
+        (format::mtl::BC7_RGBA_UNORM, 16, 4, 132, 68),
+    ] {
+        for swizzle in [
+            Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D,
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width, height, depth: 1,
+                mips: MIPS, element_bytes, block, samples: 1, swizzle,
+            }).unwrap();
+            let input = Memory::new((layout.size as usize).next_multiple_of(PAGE));
+            let mut expected = Vec::new();
+            let mut offsets = Vec::new();
+            let mut total = 0usize;
+            for (mip, info) in layout.mips.iter().enumerate() {
+                let row = info.width as usize * element_bytes as usize;
+                let bytes: Vec<u8> = (0..row * info.height as usize)
+                    .map(|i| (i.wrapping_mul(41) ^ (i >> 7) ^ (mip * 31)) as u8)
+                    .collect();
+                layout.tile(input.bytes(), mip as u32, 0, &bytes, row, bytes.len()).unwrap();
+                offsets.push(total);
+                total += row.next_multiple_of(256) * info.height as usize;
+                expected.push(bytes);
+            }
+            let src = m.wrap(input.at, input.len).expect("source buffer");
+            let output = Memory::new(total.next_multiple_of(PAGE));
+            let dst = m.wrap(output.at, output.len).expect("download buffer");
+            let tex = m.texture(TextureArgs {
+                kind: texture::kind::TWO, format: mtl_format,
+                width: width.into(), height: height.into(), depth: 1,
+                levels: MIPS.into(), layers: 1, samples: 1, usage: 1, storage: 2,
+                ..Default::default()
+            }).expect("destination texture");
+            let mut stream = Stream::default();
+            for mip in 0..MIPS {
+                let (mut args, base, _) = texture::build_gpu_detile_plan(
+                    &layout, tex.handle, width, height, block == 4, 0, mip, 0, None,
+                ).expect("gpu detile plan");
+                args.src_buf = src.handle;
+                args.src_offset = base as u64;
+                stream.detile_upload(&args);
+            }
+            for mip in 0..MIPS {
+                let info = &layout.mips[mip as usize];
+                let row = (info.width as usize * element_bytes as usize).next_multiple_of(256);
+                stream.download(tex.handle, mip, 0, [0; 3], [(width >> mip).max(1), (height >> mip).max(1), 1], dst.handle,
+                    offsets[mip as usize] as u64, row as u64, (row * info.height as usize) as u64);
+            }
+            let errors = m.errors();
+            let serial = m.submit(&mut stream).expect("submit mip uploads");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            assert_eq!(m.errors(), errors, "GPU error for {swizzle:?}, {element_bytes} bytes");
+            for mip in 0..MIPS as usize {
+                let info = &layout.mips[mip];
+                let row = info.width as usize * element_bytes as usize;
+                let pitch = row.next_multiple_of(256);
+                for y in 0..info.height as usize {
+                    assert_eq!(&output.bytes()[offsets[mip] + y * pitch..offsets[mip] + y * pitch + row],
+                        &expected[mip][y * row..(y + 1) * row], "{swizzle:?} {element_bytes} bytes mip {mip} row {y}");
+                }
+            }
+            let changed: Vec<u8> = expected[0].iter().map(|b| b ^ 0x5a).collect();
+            layout.tile(input.bytes(), 0, 0, &changed, layout.mips[0].width as usize * element_bytes as usize, changed.len()).unwrap();
+            let rows = if block == 4 { 2..15 } else { 7..57 };
+            let (mut args, base, _) = texture::build_gpu_detile_plan(
+                &layout, tex.handle, width, height, block == 4, 0, 0, 0, Some(rows.clone()),
+            ).expect("partial gpu detile plan");
+            args.src_buf = src.handle;
+            args.src_offset = base as u64;
+            let row = layout.mips[0].width as usize * element_bytes as usize;
+            let pitch = row.next_multiple_of(256);
+            let mut stream = Stream::default();
+            stream.detile_upload(&args);
+            stream.download(tex.handle, 0, 0, [0; 3], [width, height, 1], dst.handle, 0, pitch as u64, (pitch * layout.mips[0].height as usize) as u64);
+            let serial = m.submit(&mut stream).expect("submit partial upload");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            assert_eq!(m.errors(), errors, "GPU partial error for {swizzle:?}, {element_bytes} bytes");
+            for y in 0..layout.mips[0].height as usize {
+                let want = if rows.contains(&(y as u32)) { &changed } else { &expected[0] };
+                assert_eq!(&output.bytes()[y * pitch..y * pitch + row], &want[y * row..(y + 1) * row],
+                    "{swizzle:?} {element_bytes} bytes partial row {y}");
+            }
+            m.release(tex.handle);
+            m.release(dst.handle);
+            m.release(src.handle);
+        }
+    }
+}
