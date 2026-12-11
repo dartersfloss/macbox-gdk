@@ -4419,6 +4419,98 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
 }
 
 #[test]
+fn gpu_detile_handles_more_than_sixteen_batches_in_one_submit() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_handles_more_than_sixteen_batches_in_one_submit") else { return };
+    const SIDE: u32 = 128;
+    const ROW: usize = SIDE as usize * 4;
+    const BYTES: usize = ROW * SIDE as usize;
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: SIDE,
+        height: SIDE,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_S,
+    }).unwrap();
+    let expected: Vec<u8> = (0..BYTES).map(|i| (i.wrapping_mul(41) ^ (i >> 7)) as u8).collect();
+    let input = Memory::new(layout.size as usize);
+    layout.tile(input.bytes(), 0, 0, &expected, ROW, BYTES).unwrap();
+    let wrapped = m.wrap(input.at, input.len).expect("source buffer");
+    let tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: format::mtl::RGBA8_UNORM,
+        width: SIDE.into(), height: SIDE.into(), depth: 1,
+        levels: 1, layers: 1, samples: 1, usage: 1, storage: 2,
+        ..Default::default()
+    }).expect("destination texture");
+    let (mut args, sub_base, _) = texture::build_gpu_detile_plan(
+        &layout, tex.handle, SIDE, SIDE, false, 0, 0, 0, None,
+    ).expect("gpu detile plan");
+    args.src_buf = wrapped.handle;
+    args.src_offset = sub_base as u64;
+    let mut stream = Stream::default();
+    for _ in 0..17 {
+        stream.detile_upload(&args);
+        stream.barrier();
+    }
+    // Aborting after the overflow allocations must leave the bridge usable.
+    let mut bad = stream.words().to_vec();
+    bad.push(0xff | (1 << 16));
+    assert!(m.submit_words_opts_detailed(&bad, 0).is_err());
+
+    // MetalFX splits a submission into command buffers. Exercise overflow
+    // allocations on both sides, including an abort after the first commit.
+    let make_mfx = |format, width: u32, height: u32, usage| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width: width.into(), height: height.into(), usage, storage: 0,
+        ..Default::default()
+    }).expect("MetalFX texture");
+    let color = make_mfx(format::mtl::RGBA16_FLOAT, 64, 64, 1);
+    let depth = make_mfx(format::mtl::R32_FLOAT, 64, 64, 1);
+    let motion = make_mfx(format::mtl::RG16_FLOAT, 64, 64, 1);
+    let upscale = make_mfx(format::mtl::R32_UINT, 128, 128, 1 | 2 | 16);
+    let mut color_px = vec![0x3c00u16; 64 * 64 * 4];
+    let mut depth_px = vec![0.5f32; 64 * 64];
+    let mut motion_px = vec![0u16; 64 * 64 * 2];
+    m.texture_region(color.handle, true, (64, 64), color_px.as_mut_ptr().cast(), 64 * 8);
+    m.texture_region(depth.handle, true, (64, 64), depth_px.as_mut_ptr().cast(), 64 * 4);
+    m.texture_region(motion.handle, true, (64, 64), motion_px.as_mut_ptr().cast(), 64 * 4);
+    stream.temporal_upscale(
+        color.handle, depth.handle, motion.handle, 0, 0, upscale.handle,
+        [64, 64], [128, 128], [64, 64], [0.0, 0.0], [1.0, 1.0], 1.0, 0.0,
+        [0.1, 1000.0, 60.0, 1.0 / 30.0], 0x01 | 0x08 | 0x20 | (1 << 16),
+    );
+    for _ in 0..17 {
+        stream.detile_upload(&args);
+        stream.barrier();
+    }
+    let mut bad_after_split = stream.words().to_vec();
+    bad_after_split.push(0xff | (1 << 16));
+    assert!(m.submit_words_opts_detailed(&bad_after_split, 0).is_err());
+    let serial = m.submit(&mut stream).expect("submit detile batches");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0, "GPU detile failed");
+
+    let output = Memory::new(BYTES);
+    let dst = m.wrap(output.at, output.len).expect("download buffer");
+    let mut download = Stream::default();
+    download.download(tex.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], dst.handle, 0, ROW as u64, BYTES as u64);
+    let serial = m.submit(&mut download).expect("download");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0, "download failed");
+    assert_eq!(output.bytes(), expected);
+    m.release(dst.handle);
+    m.release(tex.handle);
+    m.release(wrapped.handle);
+    for handle in [color.handle, depth.handle, motion.handle, upscale.handle] {
+        m.release(handle);
+    }
+}
+
+#[test]
 fn gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit() {
     use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
     let Some(m) = bridge("gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit") else { return };

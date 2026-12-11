@@ -5831,6 +5831,26 @@ static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser,
     }
     return next;
 }
+
+// Non-pooled detile buffers need residency only for the command buffer that
+// uses them. Keep them out of the global sets so aborted submissions do not
+// leave permanent allocations behind.
+static int detile_overflow_resident(id<MTLResidencySet> __strong *set, id<MTLBuffer> buffer)
+{
+    if (!*set) {
+        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+        desc.label = @"macbox_detile_overflow";
+        desc.initialCapacity = 8;
+        NSError *err = nil;
+        *set = [device newResidencySetWithDescriptor:desc error:&err];
+        if (!*set) {
+            fprintf(stderr, "macbox_metal: detile overflow residency failed: %s\n", err.localizedDescription.UTF8String ?: "?");
+            return 0;
+        }
+    }
+    [*set addAllocation:buffer];
+    return 1;
+}
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
