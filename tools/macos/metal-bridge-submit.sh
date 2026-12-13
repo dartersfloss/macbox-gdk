@@ -1080,6 +1080,19 @@ static NTSTATUS submit(void *p)
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
                     if (covered) {
+                        // Propagate ind_cut_barrier if any consumed barrier in the run
+                        // lacks K_BARRIER_NO_IND (the leading barrier may be texture-only).
+                        if (cb_wrote_buf_since_cut && !ind_cut_barrier) {
+                            for (u64 bi = 0; bi < covered;) {
+                                u64 bh = w[at + bi], bl = (bh >> 16) & 0xffff;
+                                if (!bl) break;
+                                if (!(bh & K_BARRIER_NO_IND)) {
+                                    ind_cut_barrier = 1;
+                                    break;
+                                }
+                                bi += bl;
+                            }
+                        }
                         // Perform the existing encoder transition here. COMPUTE
                         // and BLIT wait on this fence before issuing any work.
                         END_COMPUTE

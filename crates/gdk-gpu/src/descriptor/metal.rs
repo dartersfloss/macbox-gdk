@@ -212,6 +212,7 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 struct SlotMeta {
     wrap_id: u64,
     buf_handle: u64,
+    buf_va: u64,
     null_view: u64,
     missed_va: u64,
     /// Console memory address of an unwritten render/depth/UAV target whose
@@ -255,6 +256,7 @@ struct CachedMetalView {
     null_view: u64,
     tex_root: u64,
     buf_handle: u64,
+    buf_va: u64,
     wrap_id: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
@@ -272,6 +274,7 @@ struct ResolvedCachedView {
     null_view: u64,
     tex_root: u64,
     buf_handle: u64,
+    buf_va: u64,
     wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
@@ -351,7 +354,7 @@ static DEAD_WRAP_CHUNKS: [AtomicPtr<[AtomicU64; DEAD_CHUNK_WORDS]>; DEAD_CHUNKS]
     [const { AtomicPtr::new(std::ptr::null_mut()) }; DEAD_CHUNKS];
 static DEAD_WRAP_OVERFLOW: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 
-fn mark_wrap_dead(wrap_id: u64) {
+pub(crate) fn mark_wrap_dead(wrap_id: u64) {
     if wrap_id == 0 {
         return;
     }
@@ -374,7 +377,7 @@ fn mark_wrap_dead(wrap_id: u64) {
         }
         // SAFETY: chunks installed in `DEAD_WRAP_CHUNKS` live for the process lifetime.
         let chunk = unsafe { &*ptr };
-        chunk[word & (DEAD_CHUNK_WORDS - 1)].fetch_or(mask, Ordering::Release);
+        chunk[word & (DEAD_CHUNK_WORDS - 1)].fetch_or(mask, Ordering::SeqCst);
         return;
     }
     DEAD_WRAP_OVERFLOW
@@ -382,6 +385,30 @@ fn mark_wrap_dead(wrap_id: u64) {
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(FxHashSet::default)
         .insert(wrap_id);
+}
+
+/// Clears the dead-wrap tombstone for `wrap_id` when a live constituent wrap
+/// is no longer superseded by an owned span (caller holds `BUILDING.write()`).
+pub(crate) fn unmark_wrap_dead(wrap_id: u64) {
+    if wrap_id == 0 {
+        return;
+    }
+    let word = (wrap_id >> 6) as usize;
+    let chunk_idx = word >> 10;
+    let mask = 1u64 << (wrap_id & 63);
+    if chunk_idx < DEAD_CHUNKS {
+        let ptr = DEAD_WRAP_CHUNKS[chunk_idx].load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: chunks installed in `DEAD_WRAP_CHUNKS` live for the process lifetime.
+            unsafe {
+                (&*ptr)[word & (DEAD_CHUNK_WORDS - 1)].fetch_and(!mask, Ordering::SeqCst);
+            }
+        }
+        return;
+    }
+    if let Some(set) = DEAD_WRAP_OVERFLOW.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.remove(&wrap_id);
+    }
 }
 
 #[inline]
@@ -457,6 +484,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         null_view: cached.null_view,
         tex_root: cached.tex_root,
         buf_handle: cached.buf_handle,
+        buf_va: cached.buf_va,
         wrap_id: cached.wrap_id,
         texture,
         depth,
@@ -1804,10 +1832,20 @@ impl MetalHeap {
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 self.forgotten_epoch.store(u64::MAX, Ordering::Release);
             } else {
-                self.keys[idx_u].store(key, Ordering::Release);
+                self.keys[idx_u].store(key, Ordering::SeqCst);
+                if wrap_id != 0 && is_wrap_dead(wrap_id) {
+                    self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                    self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                    self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+                }
             }
         } else {
-            self.keys[idx_u].store(key, Ordering::Release);
+            self.keys[idx_u].store(key, Ordering::SeqCst);
+            if wrap_id != 0 && is_wrap_dead(wrap_id) {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            }
         }
         let drop_item = (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth));
         (drop_item, wrap_noted)
@@ -1841,7 +1879,7 @@ impl MetalHeap {
         self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
         self.slot_buf_handle[idx_u].store(hit.buf_handle, Ordering::Relaxed);
-        self.slot_buf_va[idx_u].store(hit.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(hit.buf_va, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
         let mut late = false;
@@ -1897,7 +1935,12 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(hit.stride_val) };
         }
-        self.keys[idx_u].store(key, Ordering::Release);
+        self.keys[idx_u].store(key, Ordering::SeqCst);
+        if hit.wrap_id != 0 && is_wrap_dead(hit.wrap_id) {
+            self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
         ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
     }
 
@@ -1968,6 +2011,7 @@ impl MetalHeap {
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
                 buf_handle: meta.buf_handle,
+                buf_va: meta.buf_va,
                 wrap_id,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
@@ -1996,7 +2040,7 @@ impl MetalHeap {
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
         self.slot_buf_handle[idx_u].store(meta.buf_handle, Ordering::Relaxed);
-        self.slot_buf_va[idx_u].store(meta.buf_uav.map_or(0, |(va, _)| va), Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(meta.buf_va, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         let mut late = false;
@@ -2058,6 +2102,7 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
+        let mut slot_forgotten = false;
         if meta.missed_va != 0 {
             let heap_addr = self as *const MetalHeap as usize;
             let page = meta.missed_va >> 16;
@@ -2070,8 +2115,9 @@ impl MetalHeap {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+                slot_forgotten = true;
             } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::SeqCst);
             }
         } else if meta.lazy_target_mem != 0 {
             let heap_addr = self as *const MetalHeap as usize;
@@ -2084,11 +2130,17 @@ impl MetalHeap {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+                slot_forgotten = true;
             } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::SeqCst);
             }
         } else {
-            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::SeqCst);
+        }
+        if !slot_forgotten && wrap_id != 0 && is_wrap_dead(wrap_id) {
+            self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
         let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
             if defer_view { view } else { None },
@@ -2254,6 +2306,22 @@ impl MetalHeap {
         drop(drop_item);
     }
 
+    fn remirror_chunk_for(&self, chunk: u32, wrap_id: u64) {
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(self.count as usize);
+        let mut added = Vec::new();
+        for slot in first..last {
+            if self.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
+                self.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                added.push(slot as u32);
+            }
+        }
+        if !added.is_empty() {
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+    }
+
     /// Records that chunk `chunk` of this heap references wrap `wrap_id`, then
     /// publishes `wrap_id` in `chunk_seen[chunk]` so subsequent slots in this
     /// chunk referencing the same wrap skip `USES` completely.
@@ -2264,6 +2332,9 @@ impl MetalHeap {
             uses.get_or_insert_with(HashMap::default).entry(wrap_id).or_default().insert((me, chunk));
         }
         self.chunk_mark_wrap(chunk, wrap_id);
+        if is_wrap_dead(wrap_id) {
+            self.remirror_chunk_for(chunk, wrap_id);
+        }
     }
 
     /// Records a batch of `(wrap_id, chunk)` uses grouped by shard so each
@@ -2302,6 +2373,9 @@ impl MetalHeap {
                 }
                 prev = (wrap_id, chunk);
                 self.chunk_mark_wrap(chunk, wrap_id);
+                if is_wrap_dead(wrap_id) {
+                    self.remirror_chunk_for(chunk, wrap_id);
+                }
             }
             i = j;
         }
@@ -2378,6 +2452,54 @@ pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
         }
     }
     false
+}
+
+/// Marks live descriptor-heap slots referencing any wrap in `wrap_ids` for
+/// re-mirroring on the next heap sync without zeroing their live entries or
+/// dropping typed views. Callers must have already called `mark_wrap_dead`
+/// under `SPANS.write()` so a delayed call here cannot re-tombstone a wrap
+/// after `unmark_wrap_dead`. Safe to call without holding `BUILDING`, `WRAPS`,
+/// or `SPANS`.
+pub(crate) fn remirror_uses(wrap_ids: &[u64]) {
+    if wrap_ids.is_empty() {
+        return;
+    }
+    let mut chunks: FxHashSet<(usize, u32)> = FxHashSet::default();
+    for &wid in wrap_ids {
+        if wid == 0 {
+            continue;
+        }
+        let guard = use_shard(wid).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.as_ref().and_then(|u| u.get(&wid)) {
+            chunks.extend(list.iter().copied());
+        }
+    }
+    if chunks.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else {
+            continue;
+        };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+        let mut added = Vec::new();
+        for slot in first..last {
+            let wid = h.slot_wraps[slot].load(Ordering::Acquire);
+            if wid != 0 && wrap_ids.contains(&wid) {
+                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                added.push(slot as u32);
+            }
+        }
+        if !added.is_empty() {
+            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+    }
 }
 
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
@@ -3568,6 +3690,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.buf_handle = p.handle;
+            meta.buf_va = at.wrapping_add(offset);
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -4573,6 +4696,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.buf_handle = p.handle;
+            meta.buf_va = address;
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
@@ -4801,6 +4925,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             buf_handle: 0,
+            buf_va: 0,
             wrap_id: 0,
             fmip: None,
         };
@@ -4844,6 +4969,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             buf_handle: 0,
+            buf_va: 0,
             wrap_id: wid,
             fmip: None,
         };

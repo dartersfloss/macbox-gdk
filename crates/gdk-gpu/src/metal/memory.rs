@@ -63,6 +63,9 @@ pub(crate) struct Wrap {
     /// True if this wrap owns `handle` and must bury it on unwrap; false for
     /// views/virtual spans sharing a `PhysicalHeap` backing buffer.
     pub(crate) owned: bool,
+    /// True while a canonical owned span in `SPANS` covers this wrap's virtual
+    /// range so all translations inside it resolve to the span's single GPU VA.
+    pub(crate) covered_by_owned_span: AtomicBool,
     /// True once `translate` or `span` handed out this wrap to GPU work
     /// other than a texture upload's detile, which only reads it once into
     /// a texture of ours: memory only detiled from stays evictable
@@ -504,6 +507,12 @@ pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)
 }
 
+/// Current `unmap_epoch` for fast intra-guard / intra-command cache validation.
+#[inline]
+pub(crate) fn unmap_epoch() -> u64 {
+    UNMAP_EPOCH.load(Ordering::Acquire)
+}
+
 /// Current `(unmap_epoch, grow_epoch)` snapshot for segment validation and
 /// recording caches.
 pub(crate) fn epochs() -> (u64, u64) {
@@ -709,6 +718,12 @@ fn find(table: &WrapsTable, va: usize) -> Option<Place> {
 /// [`find`] for a texture upload's detile, leaving the wrap untouched.
 fn find_for_detile(table: &WrapsTable, va: usize) -> Option<Place> {
     let (start, w) = table.find_wrap(va)?;
+    if w.covered_by_owned_span.load(Ordering::Acquire) {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(sp) = find_owned_span(&spans, va, 1) {
+            return Some(sp);
+        }
+    }
     Some(place_in_as(start, w, va, false))
 }
 
@@ -815,9 +830,12 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         }
     };
     let first_end = first + w.len;
+    let covered = w.covered_by_owned_span.load(Ordering::Acquire);
+    let mut side_effects = SpanSideEffects::default();
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
-    // wrap follows it. Use its existing wrap + page-table pair directly.
-    let (found, short_root_end) = if first_end >= hi_limit || map.get_start(first_end).is_none() {
+    // wrap follows it, and no owned span covers it. Use its existing wrap +
+    // page-table pair directly.
+    let (found, short_root_end) = if !covered && (first_end >= hi_limit || map.get_start(first_end).is_none()) {
         (Some(place_in(first, w, va_u)), (first_end < hi_limit).then_some(first_end))
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
@@ -830,21 +848,24 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             spans
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
-                .find(|&(&(s, l), w)| {
-                    s + l > va_u && w.page_id().is_some() && (s + l >= hi_limit || map.get_start(s + l).is_none())
+                .find(|&(&(s, l), sw)| {
+                    s + l > va_u
+                        && (!covered || sw.owned)
+                        && sw.page_id().is_some()
+                        && (s + l >= hi_limit || map.get_start(s + l).is_none())
                 })
-                .map(|(&(s, l), w)| {
-                    touch_used(w);
+                .map(|(&(s, l), sw)| {
+                    touch_used(sw);
                     let offset = va_u - s;
                     (
                         Place {
-                            handle: w.handle,
-                            offset: (w.base_offset + offset) as u64,
+                            handle: sw.handle,
+                            offset: (sw.base_offset + offset) as u64,
                             wrap_offset: offset as u64,
-                            gpu: w.gpu + offset as u64,
-                            left: w.len - offset,
-                            id: w.page_id(),
-                            wrap_id: w.wrap_id,
+                            gpu: sw.gpu + offset as u64,
+                            left: sw.len - offset,
+                            id: sw.page_id(),
+                            wrap_id: sw.wrap_id,
                         },
                         (s + l < hi_limit).then_some(s + l),
                     )
@@ -861,7 +882,9 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 run_end += next.len;
             }
             let short_end = (run_end < hi_limit).then_some(run_end);
-            (span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| Some(place_in(first, w, va_u))), short_end)
+            let (sp, fx) = span_for_root_view(&map, va_u, first, run_end, lo_limit);
+            side_effects = fx;
+            (sp.or_else(|| Some(place_in(first, w, va_u))), short_end)
         }
     };
     if let Some(end) = short_root_end {
@@ -873,7 +896,240 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         note_page_used(va, 1);
         ensure_resident(p.handle);
     }
+    drop(map);
+    apply_span_side_effects(side_effects);
     found
+}
+
+#[derive(Default)]
+struct SpanSideEffects {
+    superseded_wrap_ids: Vec<u64>,
+    retired_wraps: Vec<Wrap>,
+    deferred_ids: Vec<u32>,
+}
+
+fn apply_span_side_effects(effects: SpanSideEffects) {
+    if !effects.superseded_wrap_ids.is_empty() {
+        crate::descriptor::metal::remirror_uses(&effects.superseded_wrap_ids);
+    }
+    for w in &effects.retired_wraps {
+        bury_wrap(w);
+    }
+    if !effects.deferred_ids.is_empty() {
+        let token = super::queue::pending_token();
+        if super::queue::token_finished(token) {
+            super::pages::free_ids(&effects.deferred_ids);
+        } else {
+            DEFERRED_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((token, effects.deferred_ids));
+        }
+    }
+}
+
+/// Returns the canonical owned span in `spans` covering `[va, va + len)`, if any.
+fn find_owned_span(spans: &BTreeMap<(usize, usize), Wrap>, va: usize, len: usize) -> Option<Place> {
+    let end = va.checked_add(len.max(1))?;
+    let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
+    if end.saturating_sub(va) > max_len {
+        return None;
+    }
+    let lowest = end.saturating_sub(max_len);
+    let (&(start, _), w) = spans
+        .range((lowest, 0)..=(va, usize::MAX))
+        .rev()
+        .find(|&(&(s, l), w)| w.owned && s + l >= end)?;
+    touch_used(w);
+    let offset = va - start;
+    Some(Place {
+        handle: w.handle,
+        offset: (w.base_offset + offset) as u64,
+        wrap_offset: offset as u64,
+        gpu: w.gpu + offset as u64,
+        left: w.len - offset,
+        id: w.page_id(),
+        wrap_id: w.wrap_id,
+    })
+}
+
+/// Creates and publishes a single canonical, non-overlapping owned `MTLBuffer`
+/// span covering `[init_start, init_end)` (merging any overlapping owned spans
+/// so Apple Silicon never sees two distinct GPU VAs aliasing the same physical
+/// pages). Caller holds `WRAPS.read()` and must run [`apply_span_side_effects`]
+/// on the returned [`SpanSideEffects`] *after* dropping `WRAPS.read()`.
+fn publish_owned_span(
+    map: &BTreeMap<usize, Box<Wrap>>,
+    va: usize,
+    orig_start: usize,
+    orig_end: usize,
+    init_start: usize,
+    init_end: usize,
+) -> (Option<Place>, SpanSideEffects) {
+    let Some(m) = super::metal() else {
+        return (None, SpanSideEffects::default());
+    };
+    let mut run_start = init_start;
+    let mut run_end = init_end;
+    let mut forced_merge = false;
+    let req_len = orig_end.saturating_sub(va).max(1);
+    loop {
+        {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = find_owned_span(&spans, va, req_len) {
+                return (Some(p), SpanSideEffects::default());
+            }
+            loop {
+                let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
+                let lo = run_start.saturating_sub(max_len);
+                let mut next_start = run_start;
+                let mut next_end = run_end;
+                for (&(s, l), w) in spans.range((lo, 0)..(run_end, 0)) {
+                    if w.owned && s + l > run_start && s < run_end {
+                        next_start = next_start.min(s);
+                        next_end = next_end.max(s + l);
+                        forced_merge = true;
+                    }
+                }
+                if next_start == run_start && next_end == run_end {
+                    break;
+                }
+                run_start = next_start;
+                run_end = next_end;
+            }
+        }
+        // Verify contiguous wraps in `map` cover `[run_start, run_end)`.
+        let mut cur = run_start;
+        while cur < run_end {
+            let Some(cw) = map.get(&cur) else { break };
+            if !cw.touched.load(Ordering::Relaxed) {
+                cw.touched.store(true, Ordering::Release);
+            }
+            cur += cw.len;
+        }
+        if cur != run_end {
+            if !forced_merge && (run_start, run_end) != (orig_start, orig_end) {
+                run_start = orig_start;
+                run_end = orig_end;
+            } else {
+                return (None, SpanSideEffects::default());
+            }
+        }
+        let mut run_len = run_end - run_start;
+        let made = match wrap_writable(m, run_start, run_len) {
+            Some(made) => made,
+            None if !forced_merge && (run_start, run_end) != (orig_start, orig_end) => {
+                run_start = orig_start;
+                run_end = orig_end;
+                run_len = run_end - run_start;
+                match wrap_writable(m, run_start, run_len) {
+                    Some(made) => made,
+                    None => return (None, SpanSideEffects::default()),
+                }
+            }
+            None => return (None, SpanSideEffects::default()),
+        };
+        let now = crate::frame::current();
+        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = find_owned_span(&spans, va, req_len) {
+            drop(spans);
+            m.release(made.handle);
+            return (Some(p), SpanSideEffects::default());
+        }
+        let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
+        let lo = run_start.saturating_sub(max_len);
+        let mut need_expand = false;
+        let mut overlapping_keys: Vec<(usize, usize)> = Vec::new();
+        for (&(s, l), w) in spans.range((lo, 0)..(run_end, 0)) {
+            if s + l > run_start && s < run_end {
+                if w.owned && (s < run_start || s + l > run_end) {
+                    run_start = run_start.min(s);
+                    run_end = run_end.max(s + l);
+                    forced_merge = true;
+                    need_expand = true;
+                }
+                overlapping_keys.push((s, l));
+            }
+        }
+        if need_expand {
+            drop(spans);
+            m.release(made.handle);
+            continue;
+        }
+        let mut effects = SpanSideEffects::default();
+        let removed_any = !overlapping_keys.is_empty();
+        let mut retire_owned_ids: Vec<(u32, usize, usize)> = Vec::new();
+        for key in overlapping_keys {
+            if let Some(old) = spans.remove(&key) {
+                effects.superseded_wrap_ids.push(old.wrap_id);
+                if old.owned {
+                    if let Some(old_id) = old.page_id() {
+                        retire_owned_ids.push((old_id, key.0, key.1));
+                    }
+                    effects.retired_wraps.push(old);
+                } else if let Some(old_id) = old.page_id()
+                    && super::pages::unmap_pair(old_id)
+                {
+                    effects.deferred_ids.push(old_id);
+                }
+            }
+        }
+        let retire_ids_only: Vec<u32> = retire_owned_ids.iter().map(|&(id, _, _)| id).collect();
+        let (pid, retired_page_ids) =
+            super::pages::take_over_pages(run_start as u64, run_len as u64, made.gpu, &retire_ids_only);
+        effects.deferred_ids.extend(retired_page_ids);
+        if pid.is_none() {
+            for (old_id, os, ol) in retire_owned_ids {
+                let (live, _) = super::pages::unmap(old_id, os as u64, ol as u64, |lo, hi| {
+                    most_of(map, lo as usize, hi as usize)
+                });
+                if live {
+                    effects.deferred_ids.push(old_id);
+                }
+            }
+        }
+        let wrap_id = next_wrap_id();
+        let wrap = Wrap {
+            len: run_len,
+            handle: made.handle,
+            base_offset: 0,
+            gpu: made.gpu,
+            id: Wrap::new_page_id(pid),
+            wrap_id,
+            owned: true,
+            covered_by_owned_span: AtomicBool::new(false),
+            touched: AtomicBool::new(true),
+            detiled: AtomicBool::new(false),
+            promotion: None,
+            last_used: AtomicU64::new(now),
+        };
+        let offset = va - run_start;
+        let place = Place {
+            handle: made.handle,
+            offset: offset as u64,
+            wrap_offset: offset as u64,
+            gpu: made.gpu + offset as u64,
+            left: run_len - offset,
+            id: pid,
+            wrap_id,
+        };
+        spans.insert((run_start, run_len), wrap);
+        if removed_any {
+            let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
+            SPAN_MAX.store(new_max, Ordering::Relaxed);
+        } else {
+            SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
+        }
+        for (_, cw) in map.range(run_start..run_end) {
+            cw.covered_by_owned_span.store(true, Ordering::Release);
+            effects.superseded_wrap_ids.push(cw.wrap_id);
+        }
+        for &wid in &effects.superseded_wrap_ids {
+            crate::descriptor::metal::mark_wrap_dead(wid);
+        }
+        note_removed_wraps(&effects.superseded_wrap_ids);
+        return (Some(place), effects);
+    }
 }
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
@@ -882,7 +1138,13 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 /// physical-heap sections (`!same_section` on `!owned` slices), coalesces
 /// across an aligned 8 MiB chunk so adjacent buffers share one `MTLBuffer`.
 /// Under `WRAPS`' read lock (`map`).
-fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
+fn span_for_root_view(
+    map: &BTreeMap<usize, Box<Wrap>>,
+    va: usize,
+    first: usize,
+    run_end: usize,
+    lo_limit: usize,
+) -> (Option<Place>, SpanSideEffects) {
     const ROOT_COALESCE: usize = 8 << 20;
     let place_of = |start: usize, w: &Wrap| {
         touch_used(w);
@@ -911,7 +1173,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         if let Some(key) = find_key(&spans, run_end) {
             let w = &spans[&key];
             if w.page_id().is_some() {
-                return Some(place_of(key.0, w));
+                return (Some(place_of(key.0, w)), SpanSideEffects::default());
             }
             true
         } else {
@@ -925,7 +1187,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
             if w.page_id().is_none() {
                 w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
             }
-            return Some(place_of(key.0, w));
+            return (Some(place_of(key.0, w)), SpanSideEffects::default());
         }
     }
     // Extend backward to contiguous wraps down to `lo_limit` so nearby meshes
@@ -938,12 +1200,14 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         }
         run_start = prev_start;
     }
-    let first_wrap = map.get(&run_start)?;
+    let Some(first_wrap) = map.get(&run_start) else {
+        return (None, SpanSideEffects::default());
+    };
     if !first_wrap.touched.load(Ordering::Relaxed) {
         first_wrap.touched.store(true, Ordering::Release);
     }
     let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
-    let mut same_section = true;
+    let mut same_section = !first_wrap.covered_by_owned_span.load(Ordering::Acquire);
     let mut all_slices = !first_wrap.owned;
     let mut next_base = first_base + first_wrap.len;
     let mut cur = run_start + first_wrap.len;
@@ -955,7 +1219,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         if next.owned {
             all_slices = false;
         }
-        if next.handle != first_handle || next.base_offset != next_base {
+        if next.covered_by_owned_span.load(Ordering::Acquire) || next.handle != first_handle || next.base_offset != next_base {
             same_section = false;
         }
         next_base = next.base_offset + next.len;
@@ -963,115 +1227,82 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
     }
     let orig_start = run_start;
     let orig_end = cur;
-    // If we already must make an owned `MTLBuffer` wrap across physical-page
-    // slices, coalesce across the aligned 8 MiB chunk (stopping at gaps or
-    // non-slice wraps) so adjacent buffers share one residency allocation.
-    if !same_section && all_slices && cur.saturating_sub(run_start) < ROOT_COALESCE {
-        let chunk_lo = run_start & !(ROOT_COALESCE - 1);
-        let chunk_hi = chunk_lo.saturating_add(ROOT_COALESCE).max(cur);
-        while run_start > chunk_lo {
-            let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
-            if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
-                break;
-            }
-            if !prev.touched.load(Ordering::Relaxed) {
-                prev.touched.store(true, Ordering::Release);
-            }
-            run_start = prev_start;
-        }
-        while cur < chunk_hi {
-            let Some(next) = map.get(&cur) else { break };
-            if next.owned || cur.saturating_add(next.len) > chunk_hi {
-                break;
-            }
-            if !next.touched.load(Ordering::Relaxed) {
-                next.touched.store(true, Ordering::Release);
-            }
-            cur += next.len;
-        }
-    }
-    let mut run_len = cur - run_start;
     if cur <= va {
-        return None;
+        return (None, SpanSideEffects::default());
     }
-    let now = crate::frame::current();
-    let (wrap, new_handle) = if same_section {
-        // Unlike `translate_checked`, nothing here has been through `place_in`,
-        // so a lazy section may still be outside the residency set. Once, before
-        // the span is published: cache hits then reuse it as it is.
-        promote_lazy_phys_handle(first_handle);
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            None,
-        )
-    } else {
-        let m = super::metal()?;
-        let made = match wrap_writable(m, run_start, run_len) {
-            Some(made) => made,
-            None if (run_start, cur) != (orig_start, orig_end) => {
-                // Coalescing crossed an incompatible VM region boundary; fall
-                // back to the exact un-extended range `[orig_start, orig_end)`.
-                run_start = orig_start;
-                cur = orig_end;
-                run_len = cur - run_start;
-                wrap_writable(m, run_start, run_len)?
+    if !same_section {
+        // If we already must make an owned `MTLBuffer` wrap across physical-page
+        // slices, coalesce across the aligned 8 MiB chunk (stopping at gaps or
+        // non-slice wraps) so adjacent buffers share one residency allocation.
+        if all_slices && cur.saturating_sub(run_start) < ROOT_COALESCE {
+            let chunk_lo = run_start & !(ROOT_COALESCE - 1);
+            let chunk_hi = chunk_lo.saturating_add(ROOT_COALESCE).max(cur);
+            while run_start > chunk_lo {
+                let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
+                if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
+                    break;
+                }
+                if !prev.touched.load(Ordering::Relaxed) {
+                    prev.touched.store(true, Ordering::Release);
+                }
+                run_start = prev_start;
             }
-            None => return None,
-        };
-        (
-            Wrap {
-                len: run_len,
-                handle: made.handle,
-                base_offset: 0,
-                gpu: made.gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: true,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            Some((m, made.handle)),
-        )
-    };
-    let existing = {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = find_key(&spans, cur) {
-            let w = spans.get_mut(&key).unwrap();
-            if w.page_id().is_none() {
-                w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
+            while cur < chunk_hi {
+                let Some(next) = map.get(&cur) else { break };
+                if next.owned || cur.saturating_add(next.len) > chunk_hi {
+                    break;
+                }
+                if !next.touched.load(Ordering::Relaxed) {
+                    next.touched.store(true, Ordering::Release);
+                }
+                cur += next.len;
             }
-            Some(place_of(key.0, w))
-        } else if let Some(w) = spans.get_mut(&(run_start, run_len)) {
-            if w.page_id().is_none() {
-                w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
-            }
-            Some(place_of(run_start, w))
-        } else {
-            wrap.set_page_id(super::pages::add_pair(wrap.gpu, run_len as u64));
-            SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
-            let p = place_of(run_start, &wrap);
-            spans.insert((run_start, run_len), wrap);
-            return Some(p);
         }
-    };
-    if let Some((m, handle)) = new_handle {
-        m.release(handle);
+        return publish_owned_span(map, va, orig_start, orig_end, run_start, cur);
     }
-    existing
+    let run_len = cur - run_start;
+    let now = crate::frame::current();
+    // Unlike `translate_checked`, nothing here has been through `place_in`,
+    // so a lazy section may still be outside the residency set. Once, before
+    // the span is published: cache hits then reuse it as it is.
+    promote_lazy_phys_handle(first_handle);
+    let wrap = Wrap {
+        len: run_len,
+        handle: first_handle,
+        base_offset: first_base,
+        gpu: first_gpu,
+        id: Wrap::new_page_id(None),
+        wrap_id: next_wrap_id(),
+        owned: false,
+        covered_by_owned_span: AtomicBool::new(false),
+        touched: AtomicBool::new(true),
+        detiled: AtomicBool::new(false),
+        promotion: None,
+        last_used: AtomicU64::new(now),
+    };
+    let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+    if map.range(run_start..cur).any(|(_, cw)| cw.covered_by_owned_span.load(Ordering::Acquire)) {
+        drop(spans);
+        return publish_owned_span(map, va, orig_start, orig_end, run_start, cur);
+    }
+    if let Some(key) = find_key(&spans, cur) {
+        let w = spans.get_mut(&key).unwrap();
+        if w.page_id().is_none() {
+            w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
+        }
+        (Some(place_of(key.0, w)), SpanSideEffects::default())
+    } else if let Some(w) = spans.get_mut(&(run_start, run_len)) {
+        if w.page_id().is_none() {
+            w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
+        }
+        (Some(place_of(run_start, w)), SpanSideEffects::default())
+    } else {
+        wrap.set_page_id(super::pages::add_pair(wrap.gpu, run_len as u64));
+        SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
+        let p = place_of(run_start, &wrap);
+        spans.insert((run_start, run_len), wrap);
+        (Some(p), SpanSideEffects::default())
+    }
 }
 
 /// Selects spans eligible for background eviction:
@@ -1188,11 +1419,13 @@ fn evict_cold_spans(frame: u64) {
     }
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
+    let mut owned_unmapped_ids: Vec<u32> = Vec::new();
     let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
-        // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
+        // Lock order: `BUILDING.write` -> `WRAPS.read` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         for key in candidates {
             let Some(w) = spans.get(&key) else { continue };
@@ -1205,16 +1438,31 @@ fn evict_cold_spans(frame: u64) {
             }
             if let Some(w) = spans.remove(&key) {
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
-                if let Some(id) = w.page_id() {
-                    ids.push(id);
-                }
-                removed_wrap_ids.push(w.wrap_id);
                 if w.owned {
+                    let (s, l) = key;
+                    for (_, cw) in map.range(s..s + l) {
+                        cw.covered_by_owned_span.store(false, Ordering::Release);
+                        crate::descriptor::metal::unmark_wrap_dead(cw.wrap_id);
+                    }
+                    if let Some(id) = w.page_id() {
+                        let (live, _) = super::pages::unmap(id, s as u64, l as u64, |lo, hi| {
+                            most_of(&map.map, lo as usize, hi as usize)
+                        });
+                        if live {
+                            owned_unmapped_ids.push(id);
+                        }
+                    }
+                    removed_wrap_ids.push(w.wrap_id);
                     retired.push(w);
+                } else {
+                    if let Some(id) = w.page_id() {
+                        ids.push(id);
+                    }
+                    removed_wrap_ids.push(w.wrap_id);
                 }
             }
         }
-        if !retired.is_empty() || !ids.is_empty() {
+        if !retired.is_empty() || !ids.is_empty() || !owned_unmapped_ids.is_empty() {
             let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
@@ -1223,6 +1471,17 @@ fn evict_cold_spans(frame: u64) {
     drop(views);
     for w in &retired {
         bury_wrap(w);
+    }
+    if !owned_unmapped_ids.is_empty() {
+        let token = super::queue::pending_token();
+        if super::queue::token_finished(token) {
+            super::pages::free_ids(&owned_unmapped_ids);
+        } else {
+            DEFERRED_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((token, owned_unmapped_ids));
+        }
     }
     if !ids.is_empty() {
         let token = super::queue::pending_token();
@@ -1478,9 +1737,23 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let cur_epoch = UNMAP_EPOCH.load(Ordering::Acquire);
     if let Some((hit, is_single)) = WRAP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.active == 0 {
+            return None;
+        }
+        if c.epoch != cur_epoch {
+            c.epoch = cur_epoch;
+            c.stamp = c.stamp.wrapping_add(1);
+            if c.stamp == 0 {
+                c.stamp = 1;
+                c.mru.stamp = 0;
+                for set in &mut c.sets {
+                    set[0].stamp = 0;
+                    set[1].stamp = 0;
+                }
+            }
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
@@ -1506,7 +1779,15 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         return Some((hit, is_single));
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut place = find(&map, va as usize);
+    let mut covered_by_owned = map
+        .find_wrap(va as usize)
+        .is_some_and(|(_, w)| w.covered_by_owned_span.load(Ordering::Acquire));
+    let mut place = if covered_by_owned {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        find_owned_span(&spans, va as usize, len.max(1) as usize).or_else(|| find(&map, va as usize))
+    } else {
+        find(&map, va as usize)
+    };
     // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
     if place.is_none() && DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
         drop(map);
@@ -1519,16 +1800,26 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             }
         }
         map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-        place = find(&map, va as usize);
+        covered_by_owned = map
+            .find_wrap(va as usize)
+            .is_some_and(|(_, w)| w.covered_by_owned_span.load(Ordering::Acquire));
+        place = if covered_by_owned {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            find_owned_span(&spans, va as usize, len.max(1) as usize).or_else(|| find(&map, va as usize))
+        } else {
+            find(&map, va as usize)
+        };
     }
     let mut is_single = true;
+    let mut side_effects = SpanSideEffects::default();
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
-            Some(span) => {
+            (Some(span), fx) => {
                 is_single = false;
+                side_effects = fx;
                 Some(span)
             }
-            None if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
+            (None, _) if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
                 let next_va = (va as usize).saturating_add(p.left);
                 drop(map);
                 if let Some((ds, dl, locked)) = take_deferred_covering(next_va) {
@@ -1539,23 +1830,25 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                     }
                     map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                     match span(&map, va as usize, len as usize) {
-                        Some(span) => {
+                        (Some(span), fx) => {
                             is_single = false;
+                            side_effects = fx;
                             Some(span)
                         }
-                        None => {
+                        (None, _) => {
                             CROSSINGS.fetch_add(1, Ordering::Relaxed);
                             note_miss();
                             find(&map, va as usize)
                         }
                     }
                 } else {
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                     CROSSINGS.fetch_add(1, Ordering::Relaxed);
                     note_miss();
                     place
                 }
             }
-            None => {
+            (None, _) => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
                 note_miss();
                 place
@@ -1573,9 +1866,22 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         note_page_used(va, len);
         ensure_resident(p.handle);
         if (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
+            let post_epoch = UNMAP_EPOCH.load(Ordering::Acquire);
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.active > 0 {
+                    if c.epoch != post_epoch {
+                        c.epoch = post_epoch;
+                        c.stamp = c.stamp.wrapping_add(1);
+                        if c.stamp == 0 {
+                            c.stamp = 1;
+                            c.mru.stamp = 0;
+                            for set in &mut c.sets {
+                                set[0].stamp = 0;
+                                set[1].stamp = 0;
+                            }
+                        }
+                    }
                     let start = va - p.wrap_offset;
                     let end = va.saturating_add(p.left as u64);
                     let entry = CachedWrap {
@@ -1601,14 +1907,18 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             });
         }
     }
+    drop(map);
+    apply_span_side_effects(side_effects);
     found.map(|p| (p, is_single))
 }
 
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place> {
-    let end = va.checked_add(len)?;
+fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> (Option<Place>, SpanSideEffects) {
+    let Some(end) = va.checked_add(len) else {
+        return (None, SpanSideEffects::default());
+    };
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         if len > max_len {
@@ -1631,18 +1941,20 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = find_span(&spans) {
-            return Some(p);
+            return (Some(p), SpanSideEffects::default());
         }
     }
     // The run: wraps each starting where the last ended, up to `end`.
-    let (&first, w) = map.range(..=va).next_back()?;
+    let Some((&first, w)) = map.range(..=va).next_back() else {
+        return (None, SpanSideEffects::default());
+    };
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
     let first_handle = w.handle;
     let first_base = w.base_offset;
     let first_gpu = w.gpu;
-    let mut same_section = true;
+    let mut same_section = !w.covered_by_owned_span.load(Ordering::Acquire);
     let mut all_slices = !w.owned;
     let mut next_base = w.base_offset + w.len;
     let mut run_end = first + w.len;
@@ -1655,104 +1967,80 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 if next.owned {
                     all_slices = false;
                 }
-                if next.handle != first_handle || next.base_offset != next_base {
+                if next.covered_by_owned_span.load(Ordering::Acquire)
+                    || next.handle != first_handle
+                    || next.base_offset != next_base
+                {
                     same_section = false;
                 }
                 next_base = next.base_offset + next.len;
                 run_end += next.len;
             }
-            None => return None,
+            None => return (None, SpanSideEffects::default()),
         }
     }
     let mut run_start = first;
     let orig_start = first;
     let orig_end = run_end;
-    // When a range crosses physical-page sections (`!same_section` on `!owned`
-    // slices), coalesce across an aligned 4 MiB chunk so adjacent buffers in
-    // the same streaming heap share one `MTLBuffer` instead of creating one
-    // residency allocation per small buffer.
-    const BUF_COALESCE: usize = 4 << 20;
-    if !same_section && all_slices && run_end.saturating_sub(run_start) < BUF_COALESCE {
-        let chunk_lo = run_start & !(BUF_COALESCE - 1);
-        let chunk_hi = chunk_lo.saturating_add(BUF_COALESCE).max(run_end);
-        while run_start > chunk_lo {
-            let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
-            if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
-                break;
+    if !same_section {
+        // When a range crosses physical-page sections (`!same_section` on `!owned`
+        // slices), coalesce across an aligned 4 MiB chunk so adjacent buffers in
+        // the same streaming heap share one `MTLBuffer` instead of creating one
+        // residency allocation per small buffer.
+        const BUF_COALESCE: usize = 4 << 20;
+        if all_slices && run_end.saturating_sub(run_start) < BUF_COALESCE {
+            let chunk_lo = run_start & !(BUF_COALESCE - 1);
+            let chunk_hi = chunk_lo.saturating_add(BUF_COALESCE).max(run_end);
+            while run_start > chunk_lo {
+                let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
+                if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
+                    break;
+                }
+                if !prev.touched.load(Ordering::Relaxed) {
+                    prev.touched.store(true, Ordering::Release);
+                }
+                run_start = prev_start;
             }
-            if !prev.touched.load(Ordering::Relaxed) {
-                prev.touched.store(true, Ordering::Release);
+            while run_end < chunk_hi {
+                let Some(next) = map.get(&run_end) else { break };
+                if next.owned || run_end.saturating_add(next.len) > chunk_hi {
+                    break;
+                }
+                if !next.touched.load(Ordering::Relaxed) {
+                    next.touched.store(true, Ordering::Release);
+                }
+                run_end += next.len;
             }
-            run_start = prev_start;
         }
-        while run_end < chunk_hi {
-            let Some(next) = map.get(&run_end) else { break };
-            if next.owned || run_end.saturating_add(next.len) > chunk_hi {
-                break;
-            }
-            if !next.touched.load(Ordering::Relaxed) {
-                next.touched.store(true, Ordering::Release);
-            }
-            run_end += next.len;
-        }
+        return publish_owned_span(map, va, orig_start, orig_end, run_start, run_end);
     }
-    let mut run_len = run_end - run_start;
+    let run_len = run_end - run_start;
     let now = crate::frame::current();
     // Fast path: all views in the run are consecutive slices of the same
     // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
     // residency churn) so unmapping any constituent view still invalidates
     // slots/typed views made from it.
-    let (wrap, new_handle) = if same_section {
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            None,
-        )
-    } else {
-        let m = super::metal()?;
-        let made = match wrap_writable(m, run_start, run_len) {
-            Some(made) => made,
-            None if (run_start, run_end) != (orig_start, orig_end) => {
-                // Coalescing crossed an incompatible VM region boundary; fall
-                // back to the exact un-extended range `[orig_start, orig_end)`.
-                run_start = orig_start;
-                run_end = orig_end;
-                run_len = run_end - run_start;
-                wrap_writable(m, run_start, run_len)?
-            }
-            None => return None,
-        };
-        (
-            Wrap {
-                len: run_len,
-                handle: made.handle,
-                base_offset: 0,
-                gpu: made.gpu,
-                id: Wrap::new_page_id(None),
-                wrap_id: next_wrap_id(),
-                owned: true,
-                touched: AtomicBool::new(true),
-                detiled: AtomicBool::new(false),
-                promotion: None,
-                last_used: AtomicU64::new(now),
-            },
-            Some((m, made.handle)),
-        )
+    let wrap = Wrap {
+        len: run_len,
+        handle: first_handle,
+        base_offset: first_base,
+        gpu: first_gpu,
+        id: Wrap::new_page_id(None),
+        wrap_id: next_wrap_id(),
+        owned: false,
+        covered_by_owned_span: AtomicBool::new(false),
+        touched: AtomicBool::new(true),
+        detiled: AtomicBool::new(false),
+        promotion: None,
+        last_used: AtomicU64::new(now),
     };
     let (w_handle, w_base, w_gpu, w_len, w_wrap_id) = (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id);
     let existing = {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        if map.range(run_start..run_end).any(|(_, cw)| cw.covered_by_owned_span.load(Ordering::Acquire)) {
+            drop(spans);
+            return publish_owned_span(map, va, orig_start, orig_end, run_start, run_end);
+        }
         if let Some(p) = find_span(&spans) {
             Some(p)
         } else if let Some(w) = spans.get(&(run_start, run_len)) {
@@ -1774,23 +2062,21 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
         }
     };
     if let Some(p) = existing {
-        // Another thread raced and inserted a covering span first; nobody
-        // has seen `made.handle` yet, so release it immediately.
-        if let Some((m, handle)) = new_handle {
-            m.release(handle);
-        }
-        return Some(p);
+        return (Some(p), SpanSideEffects::default());
     }
     let offset = va - run_start;
-    Some(Place {
-        handle: w_handle,
-        offset: (w_base + offset) as u64,
-        wrap_offset: offset as u64,
-        gpu: w_gpu + offset as u64,
-        left: w_len - offset,
-        id: None,
-        wrap_id: w_wrap_id,
-    })
+    (
+        Some(Place {
+            handle: w_handle,
+            offset: (w_base + offset) as u64,
+            wrap_offset: offset as u64,
+            gpu: w_gpu + offset as u64,
+            left: w_len - offset,
+            id: None,
+            wrap_id: w_wrap_id,
+        }),
+        SpanSideEffects::default(),
+    )
 }
 
 /// Returns true if any existing wrap in `map` overlaps `[at, at + len)`.
@@ -1839,6 +2125,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     id: Wrap::new_page_id(id),
                     wrap_id: next_wrap_id(),
                     owned: false,
+                    covered_by_owned_span: AtomicBool::new(false),
                     touched: AtomicBool::new(false),
                     detiled: AtomicBool::new(false),
                     promotion: None,
@@ -1889,6 +2176,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 id: Wrap::new_page_id(id),
                 wrap_id: next_wrap_id(),
                 owned: false,
+                covered_by_owned_span: AtomicBool::new(false),
                 touched: AtomicBool::new(false),
                 detiled: AtomicBool::new(false),
                 promotion: None,
@@ -2329,6 +2617,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                     if w.wrap_id == wid
                         && w.len == orig_len
                         && w.owned
+                        && !w.covered_by_owned_span.load(Ordering::Acquire)
                         && !w.touched.load(Ordering::Acquire)
                         && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= MIN_AGE =>
@@ -2460,6 +2749,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                             id: Wrap::new_page_id(id),
                             wrap_id: next_wrap_id(),
                             owned: true,
+                            covered_by_owned_span: AtomicBool::new(false),
                             touched: AtomicBool::new(false),
                             detiled: AtomicBool::new(false),
                             promotion: lazy.then(Once::new),
@@ -2526,6 +2816,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                         id: Wrap::new_page_id(id),
                         wrap_id: next_wrap_id(),
                         owned: true,
+                        covered_by_owned_span: AtomicBool::new(false),
                         touched: AtomicBool::new(false),
                         detiled: AtomicBool::new(false),
                         promotion: lazy.then(Once::new),
@@ -3326,6 +3617,7 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
 fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
+    let mut removed_owned_spans: Vec<(usize, usize, Option<u32>)> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
@@ -3342,16 +3634,20 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
                 removed_wrap_ids.push(w.wrap_id);
-                if let Some(id) = w.page_id()
+                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                if w.owned {
+                    removed_owned_spans.push((key.0, key.1, w.page_id()));
+                    removed.wraps.push(w);
+                } else if let Some(id) = w.page_id()
                     && super::pages::unmap_pair(id)
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
-                if w.owned {
-                    removed.wraps.push(w);
-                }
             }
+        }
+        if !removed_owned_spans.is_empty() {
+            let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
+            SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
     }
     // Wraps never overlap: collect all wraps overlapping any interval.
@@ -3391,6 +3687,22 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
                 removed.wraps.push(w);
             }
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
+        }
+    }
+    // Restore page-table ownership and cacheability for surviving wraps that
+    // were covered by a removed owned span.
+    for (s, l, span_id) in removed_owned_spans {
+        for (_, cw) in map.range(s..s + l) {
+            cw.covered_by_owned_span.store(false, Ordering::Release);
+            crate::descriptor::metal::unmark_wrap_dead(cw.wrap_id);
+        }
+        if let Some(id) = span_id {
+            let left = &map.map;
+            let (live, _) =
+                super::pages::unmap(id, s as u64, l as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
+            if live {
+                removed.ids.push(id);
+            }
         }
     }
     note_removed_wraps(&removed_wrap_ids);
@@ -3733,6 +4045,7 @@ mod tests {
                     id: Wrap::new_page_id(Some(at as u32 >> 16)),
                     wrap_id: at as u64,
                     owned: true,
+                    covered_by_owned_span: AtomicBool::new(false),
                     touched: AtomicBool::new(false),
                     detiled: AtomicBool::new(false),
                     promotion: None,
@@ -3813,6 +4126,7 @@ mod tests {
                     id: Wrap::new_page_id(None),
                     wrap_id: 0x7e57_0000_0000 + i as u64,
                     owned: false,
+                    covered_by_owned_span: AtomicBool::new(false),
                     touched: AtomicBool::new(false),
                     detiled: AtomicBool::new(false),
                     promotion: None,
@@ -3859,16 +4173,18 @@ mod tests {
         }
         let short = translate(base as u64, 2 << 16).expect("2-page span");
         let long = translate(base as u64, 3 << 16).expect("3-page span");
-        assert_ne!(short.handle, long.handle, "longer range made a second span");
+        assert_ne!(short.handle, long.handle, "longer range made a canonical merged span");
         {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            assert!(spans.contains_key(&(base, 2 << 16)), "shorter span stays tracked");
-            assert!(spans.contains_key(&(base, 3 << 16)), "longer span is tracked");
+            assert!(!spans.contains_key(&(base, 2 << 16)), "shorter owned span is retired when merged");
+            assert!(spans.contains_key(&(base, 3 << 16)), "longer canonical span is tracked");
         }
+        let recheck = translate(base as u64, 2 << 16).expect("2-page lookup hits canonical span");
+        assert_eq!(recheck.handle, long.handle, "shorter lookup resolves to canonical longer span");
         unwrap(base, 3 << 16);
         {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            assert!(!spans.contains_key(&(base, 2 << 16)), "shorter span removed on unwrap");
+            assert!(!spans.contains_key(&(base, 2 << 16)), "shorter span absent after unwrap");
             assert!(!spans.contains_key(&(base, 3 << 16)), "longer span removed on unwrap");
         }
         // SAFETY: ours, no longer used.

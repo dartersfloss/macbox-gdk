@@ -450,6 +450,8 @@ const WAVE_TEX_CAP: usize = 128;
 struct DispatchAccess {
     buf_reads: Vec<(u64, u64)>,
     buf_writes: Vec<(u64, u64)>,
+    buf_read_vas: Vec<(u64, u64)>,
+    buf_write_vas: Vec<(u64, u64)>,
     buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
     buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
@@ -464,6 +466,8 @@ impl DispatchAccess {
     fn clear(&mut self) {
         self.buf_reads.clear();
         self.buf_writes.clear();
+        self.buf_read_vas.clear();
+        self.buf_write_vas.clear();
         self.buf_write_handles.clear();
         self.buf_write_handles_overflow = false;
         self.tex_reads.clear();
@@ -500,6 +504,8 @@ struct ComputeWave {
     active: bool,
     buf_reads: Vec<(u64, u64)>,
     buf_writes: Vec<(u64, u64)>,
+    buf_read_vas: Vec<(u64, u64)>,
+    buf_write_vas: Vec<(u64, u64)>,
     buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
     buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
@@ -553,6 +559,8 @@ impl ComputeWave {
         self.active = false;
         self.buf_reads.clear();
         self.buf_writes.clear();
+        self.buf_read_vas.clear();
+        self.buf_write_vas.clear();
         self.buf_write_handles.clear();
         self.buf_write_handles_overflow = false;
         self.tex_reads.clear();
@@ -595,6 +603,8 @@ impl ComputeWave {
         if scope & 1 != 0 {
             self.buf_reads.clear();
             self.buf_writes.clear();
+            self.buf_read_vas.clear();
+            self.buf_write_vas.clear();
             self.buf_write_handles.clear();
             self.buf_write_handles_overflow = false;
             self.unk_buf_r = false;
@@ -636,6 +646,9 @@ impl ComputeWave {
             || ranges_overlap(&self.buf_writes, &acc.buf_reads)
             || ranges_overlap(&self.buf_writes, &acc.buf_writes)
             || ranges_overlap(&self.buf_reads, &acc.buf_writes)
+            || ranges_overlap(&self.buf_write_vas, &acc.buf_read_vas)
+            || ranges_overlap(&self.buf_write_vas, &acc.buf_write_vas)
+            || ranges_overlap(&self.buf_read_vas, &acc.buf_write_vas)
         {
             scope |= 1;
         }
@@ -661,21 +674,29 @@ impl ComputeWave {
         self.unk_tex_r |= acc.unk_tex_r;
         self.unk_tex_w |= acc.unk_tex_w;
         if !self.unk_buf_r {
-            if self.buf_reads.len() + acc.buf_reads.len() > WAVE_BUF_CAP {
+            if self.buf_reads.len() + acc.buf_reads.len() > WAVE_BUF_CAP
+                || self.buf_read_vas.len() + acc.buf_read_vas.len() > WAVE_BUF_CAP
+            {
                 self.unk_buf_r = true;
                 self.buf_reads.clear();
+                self.buf_read_vas.clear();
             } else {
                 self.buf_reads.extend_from_slice(&acc.buf_reads);
+                self.buf_read_vas.extend_from_slice(&acc.buf_read_vas);
             }
         }
         if !self.unk_buf_w {
-            if self.buf_writes.len() + acc.buf_writes.len() > WAVE_BUF_CAP {
+            if self.buf_writes.len() + acc.buf_writes.len() > WAVE_BUF_CAP
+                || self.buf_write_vas.len() + acc.buf_write_vas.len() > WAVE_BUF_CAP
+            {
                 self.unk_buf_w = true;
                 self.buf_writes.clear();
+                self.buf_write_vas.clear();
                 self.buf_write_handles.clear();
                 self.buf_write_handles_overflow = true;
             } else {
                 self.buf_writes.extend_from_slice(&acc.buf_writes);
+                self.buf_write_vas.extend_from_slice(&acc.buf_write_vas);
             }
             if acc.buf_write_handles_overflow {
                 self.buf_write_handles_overflow = true;
@@ -1002,6 +1023,11 @@ impl Recording {
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
         let caches = self.caches.get_or_insert_with(RecordingCaches::new);
+        let cur_unmap = crate::metal::memory::unmap_epoch();
+        if self.cache_unmap_epoch != cur_unmap {
+            caches.clear();
+            self.cache_unmap_epoch = cur_unmap;
+        }
         let stamp = caches.stamp;
         let set_idx = ((va >> 16) as usize) & (REC_WRAP_SETS - 1);
         if va != 0
@@ -1023,6 +1049,12 @@ impl Recording {
             }
         }
         let (p, is_single) = crate::metal::memory::translate_checked(va, len)?;
+        let post_unmap = crate::metal::memory::unmap_epoch();
+        if self.cache_unmap_epoch != post_unmap {
+            caches.clear();
+            self.cache_unmap_epoch = post_unmap;
+        }
+        let stamp = caches.stamp;
         if is_single && va != 0 && (p.left as u64) >= len && p.offset >= p.wrap_offset && p.gpu >= p.wrap_offset {
             let start = va - p.wrap_offset;
             let end = va + p.left as u64;
@@ -1056,6 +1088,11 @@ impl Recording {
             return None;
         }
         let caches = self.caches.get_or_insert_with(RecordingCaches::new);
+        let cur_unmap = crate::metal::memory::unmap_epoch();
+        if self.cache_unmap_epoch != cur_unmap {
+            caches.clear();
+            self.cache_unmap_epoch = cur_unmap;
+        }
         let stamp = caches.stamp;
         let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
         let entry = caches.root_entries[slot];
@@ -1063,7 +1100,12 @@ impl Recording {
             return Some(entry.place);
         }
         let p = crate::metal::memory::translate_root_view(va)?;
-        caches.root_entries[slot] = RecRootEntry { stamp, va, place: p };
+        let post_unmap = crate::metal::memory::unmap_epoch();
+        if self.cache_unmap_epoch != post_unmap {
+            caches.clear();
+            self.cache_unmap_epoch = post_unmap;
+        }
+        caches.root_entries[slot] = RecRootEntry { stamp: caches.stamp, va, place: p };
         Some(p)
     }
 
@@ -1542,6 +1584,9 @@ impl Recording {
         acc.unk_tex_w = ca.unbounded_tex_write;
 
         for &(va, len) in indirect_bufs {
+            if va != 0 && len != 0 {
+                acc.buf_read_vas.push((va, va.saturating_add(len)));
+            }
             if let Some(pl) = self.translate_cached(va, len) {
                 acc.buf_reads.push((pl.gpu, pl.gpu.saturating_add(len)));
             } else {
@@ -1595,8 +1640,10 @@ impl Recording {
                                 .map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
                             if let Some(pl) = self.translate_cached(address, len) {
                                 let range = (pl.gpu, pl.gpu.saturating_add(len));
+                                let va_range = (address, address.saturating_add(len));
                                 if is_uav {
                                     acc.buf_writes.push(range);
+                                    acc.buf_write_vas.push(va_range);
                                     if pl.handle != 0 && pl.left as u64 >= len && !acc.buf_write_handles_overflow {
                                         if !acc.buf_write_handles.iter().any(|&(h, _)| h == pl.handle) {
                                             if acc.buf_write_handles.len() < 8 {
@@ -1612,6 +1659,7 @@ impl Recording {
                                     }
                                 } else {
                                     acc.buf_reads.push(range);
+                                    acc.buf_read_vas.push(va_range);
                                 }
                             } else {
                                 mark_unk(&mut acc, is_uav, false);
@@ -1654,6 +1702,9 @@ impl Recording {
                                     let range = (gpu, gpu.saturating_add(bsize));
                                     if is_uav {
                                         acc.buf_writes.push(range);
+                                        if buf_va != 0 {
+                                            acc.buf_write_vas.push((buf_va, buf_va.saturating_add(bsize)));
+                                        }
                                         if buf_handle != 0 && buf_va != 0 && !acc.buf_write_handles_overflow {
                                             if !acc.buf_write_handles.iter().any(|&(h, _)| h == buf_handle) {
                                                 if acc.buf_write_handles.len() < 8 {
@@ -1669,6 +1720,9 @@ impl Recording {
                                         }
                                     } else {
                                         acc.buf_reads.push(range);
+                                        if buf_va != 0 {
+                                            acc.buf_read_vas.push((buf_va, buf_va.saturating_add(bsize)));
+                                        }
                                     }
                                 } else if is_tex && tex != 0 {
                                     if is_uav {
@@ -1746,10 +1800,14 @@ impl Recording {
                 && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
             {
                 let touches = self.wave.pending_barrier_res.iter().any(|&(_, range)| {
-                    let (_, gpu, len) = range.unwrap();
+                    let (va, gpu, len) = range.unwrap();
                     let end = gpu.saturating_add(len);
+                    let va_end = va.saturating_add(len);
                     self.wave.scratch.buf_reads.iter().any(|&(s, e)| gpu < e && s < end)
                         || self.wave.scratch.buf_writes.iter().any(|&(s, e)| gpu < e && s < end)
+                        || (va != 0
+                            && (self.wave.scratch.buf_read_vas.iter().any(|&(s, e)| va < e && s < va_end)
+                                || self.wave.scratch.buf_write_vas.iter().any(|&(s, e)| va < e && s < va_end)))
                 });
                 if !touches {
                     emit_scope = 0;
@@ -1783,6 +1841,7 @@ impl Recording {
                     self.wave.buf_write_handles.retain(|&(h, _)| !res.iter().any(|&(rh, _)| rh == h));
                     if self.wave.buf_write_handles.is_empty() && !self.wave.buf_write_handles_overflow {
                         self.wave.buf_writes.clear();
+                        self.wave.buf_write_vas.clear();
                     }
                 }
                 if emit_scope & 2 != 0 && !self.wave.unk_tex_w {
@@ -6542,6 +6601,26 @@ mod tests {
         crate::object::release_ref(buf_b);
         assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
         assert_eq!(got, vec![0x7c; 64], "named barrier refresh must copy buf_a bytes into shadow");
+    }
+
+    #[test]
+    fn compute_wave_detects_aliased_owned_span_vs_section_indirect_read() {
+        let mut wave = ComputeWave::default();
+        wave.active = true;
+        // Producer writes through owned span S_owned (gpu=0x2000_0000, len=256 KiB)
+        // covering guest VA 0x1_01FD_0000..0x1_0201_0000.
+        wave.buf_writes.push((0x2000_0000, 0x2004_0000));
+        wave.buf_write_vas.push((0x1_01FD_0000, 0x1_0201_0000));
+        wave.buf_write_handles.push((0xAA, Some((0x1_01FD_0000, 256 << 10))));
+        wave.pending_barrier_scope = 1;
+        wave.merge_barrier_res(&[(0xAA, Some((0x1_01FD_0000, 0x2000_0000, 256 << 10)))]);
+
+        // Consumer indirect dispatch reads 12 bytes at guest VA 0x1_01FD_CD00
+        // even if translated through a different GPU address (section H1).
+        let mut acc = DispatchAccess::default();
+        acc.buf_reads.push((0x10FD_CD00, 0x10FD_CD0C));
+        acc.buf_read_vas.push((0x1_01FD_CD00, 0x1_01FD_CD0C));
+        assert_eq!(wave.conflicts_with(&acc), 1, "ComputeWave must detect guest-VA conflict across aliased GPU addresses");
     }
 
     #[test]

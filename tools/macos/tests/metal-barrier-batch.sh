@@ -24,6 +24,10 @@ int main(void)
     assert(!compute_fence_run(w, 20, 3, 1, 0, 1));
     assert(compute_fence_run(w, 20, 3, 1, 1, 1) == 3);
     w[2] &= ~K_BARRIER_NO_IND;
+    // Leading K_BARRIER_NO_IND followed by indirect-relevant K_BARRIER(0):
+    // compute_fence_run consumes both barriers (covered == 3); submit scans the
+    // consumed run so ind_cut_barrier is set whenever any barrier lacks K_BARRIER_NO_IND.
+    assert(compute_fence_run(w, 20, 3, 1, 0, 1) == 3);
     for (int i = 4; i <= 9; i++) {
         if (i == 6 || i == 7) continue;
         w[i] ^= 1;

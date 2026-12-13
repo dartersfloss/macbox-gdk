@@ -762,6 +762,73 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     Some(id)
 }
 
+/// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)
+/// for a canonical owned span covering `[va, va + len)`, switches GPU
+/// page-table ownership of every 64 KiB page in that range to this span, and
+/// atomically transfers coverage/retires any superseded `retire_owned_ids`
+/// under the same lock so pages never flicker to unmapped or leak refcounts.
+pub(crate) fn take_over_pages(va: u64, len: u64, gpu: u64, retire_owned_ids: &[u32]) -> (Option<u32>, Vec<u32>) {
+    let mut o = owners();
+    let id = match o.free.pop_front() {
+        Some(id) => id,
+        None if (o.ids.len() as u32) < IDS => {
+            o.ids.push(None);
+            o.ids.len() as u32 - 1
+        }
+        None => return (None, Vec::new()),
+    };
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: true, covered: false });
+    for t in o.live() {
+        t.pair(id, gpu, len);
+    }
+    for (page, bytes) in pages(va, len) {
+        let Some(entry) = o.entry(page, true) else { continue };
+        o.own(entry, Some((id, bytes)));
+    }
+    let mut retired_ids = Vec::with_capacity(retire_owned_ids.len());
+    for &old_id in retire_owned_ids {
+        let Some(was) = o.ids.get(old_id as usize).copied().flatten() else {
+            continue;
+        };
+        if was.covered {
+            let end = was.va.saturating_add(was.len);
+            if was.va < end {
+                let last_page = (end - 1) & !((1u64 << PAGE_SHIFT) - 1);
+                let mut cur = was.va;
+                loop {
+                    o.cover_wrap(id, cur);
+                    if cur >= last_page {
+                        break;
+                    }
+                    let next = (cur & !(HUGE_WRAP_CHUNK - 1)).saturating_add(HUGE_WRAP_CHUNK);
+                    cur = next.min(last_page);
+                }
+            }
+            o.cover(was.va, was.len, -1);
+        }
+        if let Some(spans) = o.huge_spans.remove(&old_id) {
+            for (s, e) in spans {
+                if s < e {
+                    let last_page = (e - 1) & !((1u64 << PAGE_SHIFT) - 1);
+                    let mut cur = s;
+                    loop {
+                        o.cover_wrap(id, cur);
+                        if cur >= last_page {
+                            break;
+                        }
+                        let next = (cur & !(HUGE_WRAP_CHUNK - 1)).saturating_add(HUGE_WRAP_CHUNK);
+                        cur = next.min(last_page);
+                    }
+                    o.cover(s, e - s, -1);
+                }
+            }
+        }
+        o.ids[old_id as usize] = None;
+        retired_ids.push(old_id);
+    }
+    (Some(id), retired_ids)
+}
+
 /// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
 /// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
 pub(crate) fn unmap_pair(id: u32) -> bool {
