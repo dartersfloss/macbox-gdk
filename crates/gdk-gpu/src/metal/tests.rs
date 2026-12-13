@@ -7263,3 +7263,238 @@ fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_s
         m.release(h);
     }
 }
+
+/// End-to-end offline blueprint prebuild test: records real hand-assembled RDNA2
+/// compute and graphics (VS+PS) PSO blueprints via `BlueprintWriter`, compiles
+/// them offline in a `MACBOX_PREBUILD=1` subprocess via `PrebuildShaderPool` +
+/// `Prebuild::make()` + `save_pipeline_cache()`, and verifies a subsequent
+/// runtime subprocess hits the written Metal binary archive shards with 0 misses.
+#[test]
+fn offline_blueprint_prebuild_compiles_compute_and_render_into_metal_archive_and_hits() {
+    use crate::pipeline::blueprints::{BlueprintStore, BlueprintWriter};
+    use crate::pipeline::host::GraphicsState;
+    use crate::pipeline::{self, Prebuild, PrebuildShaderPool};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    const NAME: &str =
+        "offline_blueprint_prebuild_compiles_compute_and_render_into_metal_archive_and_hits";
+    const PHASE: &str = "MACBOX_TEST_OFFLINE_BLUEPRINT_PHASE";
+    const CACHE_ENV: &str = "MACBOX_TEST_OFFLINE_BLUEPRINT_DIR";
+
+    let build_graphics_state = || -> Vec<u8> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        // Matches `list_bench::gfx10::vertex_container` + `pixel_container`.
+        let names = [c"POSITION", c"NORMAL", c"TEXCOORD"];
+        let mut raw_elems = Vec::new();
+        for (&(fmt, off), name) in [(6u32, 0u32), (6, 12), (16, 24)].iter().zip(names) {
+            let mut e = [0u8; 32];
+            e[..8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+            e[8..12].copy_from_slice(&0u32.to_le_bytes()); // SemanticIndex
+            e[12..16].copy_from_slice(&fmt.to_le_bytes());
+            e[16..20].copy_from_slice(&0u32.to_le_bytes()); // InputSlot
+            e[20..24].copy_from_slice(&off.to_le_bytes());
+            raw_elems.extend_from_slice(&e);
+        }
+        let mut g = GraphicsState::default();
+        // Subobject 12: InputLayout
+        let mut sub12 = [0u8; 24];
+        sub12[0..4].copy_from_slice(&12u32.to_le_bytes());
+        sub12[8..16].copy_from_slice(&(raw_elems.as_ptr() as u64).to_le_bytes());
+        sub12[16..20].copy_from_slice(&3u32.to_le_bytes());
+        // SAFETY: `raw_elems` and `names` are live for the duration of `g.read`.
+        unsafe { g.read(12, sub12.as_ptr()) };
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        let mut encoded = Vec::new();
+        g.encode(&mut encoded);
+        encoded
+    };
+
+    if let Ok(phase) = std::env::var(PHASE) {
+        let base = PathBuf::from(std::env::var(CACHE_ENV).unwrap());
+        let shaders_dir = base.join("shaders");
+        let pipelines_dir = base.join("pipelines");
+        if phase == "prebuild" || phase == "resume" {
+            pipeline::enable_prebuild_mode();
+        }
+        let _ = crate::shader_cache::use_shader_cache(shaders_dir);
+        pipeline::use_pipeline_cache(pipelines_dir.clone());
+        let m = metal().expect("child must have Metal bridge");
+        let store = BlueprintStore::open(&pipelines_dir).expect("open blueprint store");
+        assert_eq!(store.blueprints().len(), 2, "expected compute + graphics blueprints");
+        assert_eq!(store.containers_len(), 3, "expected cs + vs + ps containers");
+
+        let mut use_counts: HashMap<(&'static str, [u8; 32]), usize> = HashMap::new();
+        for rec in store.blueprints() {
+            for &(stage, hash) in &rec.stages {
+                *use_counts.entry((stage, hash)).or_default() += 1;
+            }
+        }
+        let pool = PrebuildShaderPool::new(use_counts);
+        let mut pack = store.open_pack().expect("open containers.pack");
+
+        match phase.as_str() {
+            "prebuild" => {
+                let before = m.archive_stats(false);
+                assert_eq!(before.enabled, 1, "{before:?}");
+                assert_eq!(before.shards_loaded, 0, "{before:?}");
+
+                for rec in store.blueprints() {
+                    let pre = if rec.compute {
+                        let hash = rec.stages[0].1;
+                        Prebuild::compute_pooled(
+                            hash,
+                            || BlueprintStore::read_container(&mut pack, store.container_loc(&hash)?, &hash),
+                            &pool,
+                        )
+                        .expect("compute prebuild")
+                    } else {
+                        Prebuild::graphics_blueprint_pooled(
+                            &rec.stages,
+                            rec.graphics_bytes.as_deref().unwrap(),
+                            |hash| BlueprintStore::read_container(&mut pack, store.container_loc(&hash)?, &hash),
+                            &pool,
+                        )
+                        .expect("graphics prebuild")
+                    };
+                    pre.make().unwrap_or_else(|e| panic!("prebuild failed: {e}"));
+                    pool.release(&pre);
+                }
+
+                pipeline::save_pipeline_cache();
+                let after = m.archive_stats(false);
+                assert!(after.shards_written >= 1, "expected shards written: {after:?}");
+                assert_eq!(
+                    (after.add_failures, after.save_failures, after.rename_failures),
+                    (0, 0, 0),
+                    "{after:?}"
+                );
+                assert!(
+                    pipelines_dir.join("prebuilt-metal-pipelines.txt").is_file(),
+                    "prebuilt-metal-pipelines.txt must be saved"
+                );
+            }
+            "resume" => {
+                let before = m.archive_stats(false);
+                assert_eq!(before.enabled, 1, "{before:?}");
+                assert!(before.shards_loaded >= 1, "expected loaded shards: {before:?}");
+                for rec in store.blueprints() {
+                    let key = if rec.compute {
+                        Prebuild::compute_key(rec.stages[0].1)
+                    } else {
+                        Prebuild::graphics_blueprint_key(
+                            &rec.stages,
+                            rec.graphics_bytes.as_deref().unwrap(),
+                        )
+                        .expect("graphics key")
+                    };
+                    assert!(pipeline::prebuilt(&key), "key {key} should be marked prebuilt");
+                }
+            }
+            "hit" => {
+                let before = m.archive_stats(false);
+                assert_eq!(before.enabled, 0, "{before:?}");
+                assert!(before.shards_loaded >= 1, "expected loaded shards: {before:?}");
+
+                // Compile both pipelines in non-prebuild mode and confirm binary archive hits.
+                for rec in store.blueprints() {
+                    let pre = if rec.compute {
+                        let hash = rec.stages[0].1;
+                        Prebuild::compute_pooled(
+                            hash,
+                            || BlueprintStore::read_container(&mut pack, store.container_loc(&hash)?, &hash),
+                            &pool,
+                        )
+                        .expect("compute")
+                    } else {
+                        Prebuild::graphics_blueprint_pooled(
+                            &rec.stages,
+                            rec.graphics_bytes.as_deref().unwrap(),
+                            |hash| BlueprintStore::read_container(&mut pack, store.container_loc(&hash)?, &hash),
+                            &pool,
+                        )
+                        .expect("graphics")
+                    };
+                    pre.make().unwrap_or_else(|e| panic!("runtime hit build failed: {e}"));
+                    pool.release(&pre);
+                }
+
+                let after = m.archive_stats(false);
+                assert!(
+                    after.hits >= before.hits + 2,
+                    "expected >=2 archive hits (compute + render): {before:?} -> {after:?}"
+                );
+                assert_eq!(after.misses, before.misses, "unexpected miss: {before:?} -> {after:?}");
+            }
+            other => panic!("unknown phase {other}"),
+        }
+        return;
+    }
+
+    let Some(_m) = bridge(NAME) else { return };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = format!(r"Z:\tmp\macbox-offline-prebuild-test-{}-{nanos}", std::process::id());
+    let metal_cache = format!(r"{root}\metal-cache");
+    let pipelines_dir = PathBuf::from(&root).join("pipelines");
+    std::fs::create_dir_all(&metal_cache).unwrap();
+    std::fs::create_dir_all(&pipelines_dir).unwrap();
+
+    // Seed blueprints + shader containers (simulating Phase 1 capture).
+    let cs = crate::list_bench::gfx10::compute_container();
+    let vs = crate::list_bench::gfx10::vertex_container();
+    let ps = crate::list_bench::gfx10::pixel_container();
+    let cs_hash = *blake3::hash(&cs).as_bytes();
+    let vs_hash = *blake3::hash(&vs).as_bytes();
+    let ps_hash = *blake3::hash(&ps).as_bytes();
+    let state_bytes = build_graphics_state();
+    {
+        let mut w = BlueprintWriter::open(&pipelines_dir).expect("BlueprintWriter::open");
+        assert!(w.write_container(cs_hash, &cs).unwrap());
+        assert!(w.write_container(vs_hash, &vs).unwrap());
+        assert!(w.write_container(ps_hash, &ps).unwrap());
+        assert!(w.write_compute(cs_hash).unwrap());
+        assert!(w.write_graphics(&[("vertex", vs_hash), ("pixel", ps_hash)], &state_bytes).unwrap());
+        w.flush().unwrap();
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for (phase, prebuild, write) in [
+        ("prebuild", "1", "1"),
+        ("resume", "1", "1"),
+        ("hit", "0", "0"),
+    ] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                &format!("metal::tests::{NAME}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PHASE, phase)
+            .env(CACHE_ENV, &root)
+            .env("MACBOX_PREBUILD", prebuild)
+            .env("MACBOX_METAL_CACHE", &metal_cache)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", write)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}

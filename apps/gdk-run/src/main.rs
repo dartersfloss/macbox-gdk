@@ -7,6 +7,8 @@ mod census;
 mod inspect;
 mod pad_effects;
 mod plugins;
+#[cfg(windows)]
+mod prebuild;
 mod replay;
 mod run;
 mod shader;
@@ -123,6 +125,31 @@ enum Command {
     /// Run a captured frame's GPU work again without the title, with what
     /// it costs and experiments on it (docs/replay.md).
     Replay(Box<replay::Replay>),
+    /// Pre-translate shaders and compile host pipelines offline from captured
+    /// PSO blueprints (`<cache>/pipelines/blueprints/`), outside the title.
+    Prebuild {
+        /// Optional paths to scan for standalone raw DXBC compute shaders in
+        /// addition to captured blueprints.
+        paths: Vec<PathBuf>,
+        /// Positive worker thread count (default: logical cores).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+        /// Only prebuild pipelines listed in early-pipelines.txt.
+        #[arg(long)]
+        early_only: bool,
+        /// Only prebuild compute pipelines.
+        #[arg(long)]
+        compute_only: bool,
+        /// Build at most N pipelines (useful for smoke testing).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Rebuild pipelines even if already recorded in prebuilt-metal-pipelines.txt.
+        #[arg(long)]
+        rebuild: bool,
+        /// Print captured blueprint and prebuild cache counts without compiling.
+        #[arg(long)]
+        status: bool,
+    },
     /// Show the resolved configuration and check it.
     Config,
     /// Check the host D3D12 device for mesh shaders and shader model 6.6.
@@ -292,6 +319,35 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Replay(options) => replay::run(*options),
+        Command::Prebuild {
+            paths,
+            jobs,
+            early_only,
+            compute_only,
+            limit,
+            rebuild,
+            status,
+        } => {
+            #[cfg(windows)]
+            {
+                prebuild::run(
+                    paths,
+                    jobs.map(NonZeroUsize::get),
+                    early_only,
+                    compute_only,
+                    limit,
+                    rebuild,
+                    status,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (paths, jobs, early_only, compute_only, limit, rebuild, status);
+                anyhow::bail!(
+                    "prebuild requires the Windows/Wine build; on macOS run ./macbox.sh prebuild or tools/macos/run.sh prebuild"
+                )
+            }
+        }
         Command::Config => show_config(),
         Command::GpuCheck => gpu_check(),
     }
@@ -396,6 +452,46 @@ mod tests {
         assert!(matches!(default.command, Command::Run { console: Console::SeriesS, .. }));
         let explicit = Cli::try_parse_from(["gdk-run", "run", "probe.exe", "--console", "series-x"]).unwrap();
         assert!(matches!(explicit.command, Command::Run { console: Console::SeriesX, .. }));
+    }
+
+    #[test]
+    fn prebuild_subcommand_parses_flags() {
+        use clap::Parser;
+        use super::{Cli, Command};
+
+        let parsed = Cli::try_parse_from([
+            "gdk-run",
+            "prebuild",
+            "--jobs",
+            "8",
+            "--early-only",
+            "--compute-only",
+            "--limit",
+            "50",
+            "--rebuild",
+            "--status",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Prebuild {
+                paths,
+                jobs,
+                early_only,
+                compute_only,
+                limit,
+                rebuild,
+                status,
+            } => {
+                assert!(paths.is_empty());
+                assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(8));
+                assert!(early_only);
+                assert!(compute_only);
+                assert_eq!(limit, Some(50));
+                assert!(rebuild);
+                assert!(status);
+            }
+            _ => panic!("expected Prebuild"),
+        }
     }
 
     fn outside() -> PathBuf {

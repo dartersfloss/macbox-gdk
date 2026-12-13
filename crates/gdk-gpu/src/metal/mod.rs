@@ -174,7 +174,7 @@ fn make() -> Result<Metal, String> {
         name: [0; 64],
         err: [0; 128],
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0"))
-            | (u64::from(std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")) << 1),
+            | (u64::from(crate::pipeline::prebuild_mode()) << 1),
         gpu_family: 0,
     };
     // SAFETY: the entry's struct.

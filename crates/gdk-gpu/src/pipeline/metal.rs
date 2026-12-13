@@ -713,6 +713,24 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, false)
+    }
+
+    /// Offline prebuild variant: compiles and archives the pipeline while
+    /// skipping runtime-only static sampler tables, lazy rect-GS snapshots,
+    /// and `MTLDepthStencilState` objects that are never bound to a command buffer.
+    pub(crate) fn new_for_prebuild(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+    ) -> Option<MetalPipeline> {
+        Self::build(shaders, g, true)
+    }
+
+    fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        prebuild: bool,
+    ) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -766,6 +784,9 @@ impl MetalPipeline {
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
         let stage_samplers = |v: Visibility| {
+            if prebuild {
+                return 0;
+            }
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
         };
@@ -916,7 +937,8 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
-        let rect_gs_src = if !is_mesh
+        let rect_gs_src = if !prebuild
+            && !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
             && !host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil))
@@ -931,7 +953,7 @@ impl MetalPipeline {
         } else {
             None
         };
-        let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
+        let depth = if depth_used && !prebuild { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         let mut writes_tex_uavs = false;
         let mut reads_typed_buffer = false;

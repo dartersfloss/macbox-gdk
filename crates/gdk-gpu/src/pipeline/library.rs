@@ -539,6 +539,8 @@ fn metal_tag() -> String {
         "MACBOX_METAL_CACHE",
         "MACBOX_METAL_NO_CACHE",
         "MACBOX_METAL_ARCHIVE_WRITE",
+        "MACBOX_METAL_MTL4_COMPILER",
+        "MACBOX_METAL4_CMD",
         "MACBOX_METAL_FAST_IR",
         "MACBOX_METAL_IR_FLAGS",
         "MACBOX_METAL_EXTRA_FLAGS",
@@ -664,6 +666,25 @@ pub(crate) fn prebuilt(key: &str) -> bool {
             .prebuilt
             .contains(key)
     })
+}
+
+/// Number of pipeline keys currently recorded as prebuilt for the active tag.
+pub(crate) fn prebuilt_count() -> usize {
+    if crate::metal::on() {
+        return with_metal_prebuilt(|m| m.keys.len());
+    }
+    library().map_or(0, |l| {
+        l.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prebuilt
+            .len()
+    })
+}
+
+/// Number of pipeline keys listed in `early-pipelines.txt`.
+pub(crate) fn early_count() -> usize {
+    used().as_ref().map_or(0, |u| u.before.len())
 }
 
 /// The pre-build has the title pipeline `key` in the library now.

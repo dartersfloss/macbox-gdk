@@ -482,7 +482,7 @@ fn interpolants() -> [Element; 4] {
     ]
 }
 
-pub(super) fn vertex_container() -> Vec<u8> {
+pub(crate) fn vertex_container() -> Vec<u8> {
     let mut data = vec![0u8; 0x190];
     // Inputs: usage (6 generic), row, mask, first VGPR, highest channel.
     let inputs: [[u8; 5]; 3] = [[6, 0, 7, 4, 2], [6, 1, 7, 7, 2], [6, 2, 3, 10, 1]];
@@ -512,7 +512,7 @@ pub(super) fn vertex_container() -> Vec<u8> {
     container(1, &p, &[(b"ISG1", isg), (b"OSG1", osg)])
 }
 
-pub(super) fn pixel_container() -> Vec<u8> {
+pub(crate) fn pixel_container() -> Vec<u8> {
     let mut data = vec![0u8; 0x14c + 8 * (4 + 400)];
     // Inputs: usage, row, mask, attribute, default, second row, slot, flags.
     for n in 0..3u8 {
@@ -548,7 +548,7 @@ pub(super) fn pixel_container() -> Vec<u8> {
     container(0, &p, &[(b"ISG1", isg), (b"OSG1", osg)])
 }
 
-pub(super) fn compute_container() -> Vec<u8> {
+pub(crate) fn compute_container() -> Vec<u8> {
     let mut data = vec![0u8; 0x40];
     // COMPUTE_PGM_RSRC2: one user SGPR, group ids x and y, thread ids x
     // and y.

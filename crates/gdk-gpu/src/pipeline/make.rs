@@ -419,11 +419,22 @@ fn prewarm_all() -> bool {
     *ON.get_or_init(|| std::env::var("MACBOX_PREWARM_ALL").is_ok_and(|v| v == "1"))
 }
 
+/// `MACBOX_PSO_CAPTURE_ONLY=1`: skip eager creation-time compilation so a
+/// fast capture pass can record PSO blueprints and hand off compilation to
+/// offline `gdk-run prebuild` (`MACBOX_PREBUILD=1`) without stalling in-game.
+fn capture_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_PSO_CAPTURE_ONLY").is_ok_and(|v| v == "1"))
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or whenever `MACBOX_PREWARM_ALL=1` is set.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
+    if capture_only() {
+        return;
+    }
     let prewarm_compute = crate::metal::on() && p.graphics.is_none() && p.shaders.len() == 1;
     if p.made.get().is_none()
         && !p.shaders.is_empty()

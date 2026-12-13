@@ -13,6 +13,7 @@ Usage:
   ./macbox.sh                                  Auto-detect Mac RAM & launch last title (or pick .exe)
   ./macbox.sh <title.exe>                      Auto-detect Mac RAM & launch <title.exe>
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
+  ./macbox.sh prebuild [OPTIONS] [--capture <title.exe>] [scan-dirs...]
   ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
   ./macbox.sh inspect <title.exe>
   ./macbox.sh config
@@ -110,6 +111,212 @@ case "$1" in
         export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
         cargo xtask policy
         exec sh tools/macos/test-metal.sh "$@"
+        ;;
+    prebuild)
+        shift
+        export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+        export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
+        export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
+        PB_CAPTURE_EXE=""
+        PB_CAPTURE_TIMEOUT="${MACBOX_CAPTURE_TIMEOUT:-300}"
+        PB_CONSOLE=""
+        PB_MUTE="1"
+        PB_DRY_RUN=0
+        PB_JOBS=""
+        PB_EARLY_ONLY=0
+        PB_COMPUTE_ONLY=0
+        PB_LIMIT=""
+        PB_REBUILD=0
+        PB_STATUS=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --jobs)
+                    [ $# -ge 2 ] || { echo "macbox: --jobs requires a value" >&2; exit 1; }
+                    PB_JOBS="$2"; shift 2 ;;
+                --jobs=*)
+                    PB_JOBS="${1#*=}"; shift ;;
+                --early-only)
+                    PB_EARLY_ONLY=1; shift ;;
+                --compute-only)
+                    PB_COMPUTE_ONLY=1; shift ;;
+                --limit)
+                    [ $# -ge 2 ] || { echo "macbox: --limit requires a value" >&2; exit 1; }
+                    PB_LIMIT="$2"; shift 2 ;;
+                --limit=*)
+                    PB_LIMIT="${1#*=}"; shift ;;
+                --rebuild)
+                    PB_REBUILD=1; shift ;;
+                --status)
+                    PB_STATUS=1; shift ;;
+                --capture)
+                    [ $# -ge 2 ] || { echo "macbox: --capture requires a <title.exe> path" >&2; exit 1; }
+                    PB_CAPTURE_EXE="$2"; shift 2 ;;
+                --capture=*)
+                    PB_CAPTURE_EXE="${1#*=}"; shift ;;
+                --capture-timeout)
+                    [ $# -ge 2 ] || { echo "macbox: --capture-timeout requires seconds" >&2; exit 1; }
+                    PB_CAPTURE_TIMEOUT="$2"; shift 2 ;;
+                --capture-timeout=*)
+                    PB_CAPTURE_TIMEOUT="${1#*=}"; shift ;;
+                --console)
+                    [ $# -ge 2 ] || { echo "macbox: --console requires a value" >&2; exit 1; }
+                    PB_CONSOLE="$2"; shift 2 ;;
+                --console=*)
+                    PB_CONSOLE="${1#*=}"; shift ;;
+                --arm64)
+                    export MACBOX_WINE_ARM64="1"; shift ;;
+                --no-arm64)
+                    export MACBOX_WINE_ARM64="0"; shift ;;
+                --arm64ec)
+                    export MACBOX_ARM64EC="1"; shift ;;
+                --no-arm64ec)
+                    export MACBOX_ARM64EC="0"; shift ;;
+                --gpu)
+                    [ $# -ge 2 ] || { echo "macbox: --gpu requires a value" >&2; exit 1; }
+                    export MACBOX_GPU="$2"; shift 2 ;;
+                --gpu=*)
+                    export MACBOX_GPU="${1#*=}"; shift ;;
+                --fast-ir)
+                    [ $# -ge 2 ] || { echo "macbox: --fast-ir requires a value" >&2; exit 1; }
+                    export MACBOX_METAL_FAST_IR="$2"; shift 2 ;;
+                --fast-ir=*)
+                    export MACBOX_METAL_FAST_IR="${1#*=}"; shift ;;
+                --paired-waves)
+                    export MACBOX_PAIRED_WAVES="1"; shift ;;
+                --no-paired-waves)
+                    export MACBOX_PAIRED_WAVES="0"; shift ;;
+                --hw-rt)
+                    export MACBOX_METAL_HW_RT="1"; shift ;;
+                --no-hw-rt)
+                    export MACBOX_METAL_HW_RT="0"; shift ;;
+                --mtl4-compiler)
+                    [ $# -ge 2 ] || { echo "macbox: --mtl4-compiler requires 0 or 1" >&2; exit 1; }
+                    export MACBOX_METAL_MTL4_COMPILER="$2"; shift 2 ;;
+                --mtl4-compiler=*)
+                    export MACBOX_METAL_MTL4_COMPILER="${1#*=}"; shift ;;
+                --cache-dir)
+                    [ $# -ge 2 ] || { echo "macbox: --cache-dir requires a value" >&2; exit 1; }
+                    export MACBOX_CACHE_DIR="$2"; shift 2 ;;
+                --cache-dir=*)
+                    export MACBOX_CACHE_DIR="${1#*=}"; shift ;;
+                --metal-cache)
+                    [ $# -ge 2 ] || { echo "macbox: --metal-cache requires a value" >&2; exit 1; }
+                    export MACBOX_METAL_CACHE="$2"; shift 2 ;;
+                --metal-cache=*)
+                    export MACBOX_METAL_CACHE="${1#*=}"; shift ;;
+                --mute)
+                    PB_MUTE="1"; shift ;;
+                --no-mute)
+                    PB_MUTE="0"; shift ;;
+                --dry-run)
+                    PB_DRY_RUN=1; shift ;;
+                --)
+                    shift; break ;;
+                -*)
+                    echo "macbox: unknown prebuild option '$1'" >&2; exit 1 ;;
+                *)
+                    break ;;
+            esac
+        done
+        if [ "$PB_DRY_RUN" -eq 1 ]; then
+            echo "Resolved prebuild command:"
+            if [ -n "$PB_CAPTURE_EXE" ]; then
+                printf '  Phase 1 (capture): MACBOX_PSO_BLUEPRINTS=1 MACBOX_PSO_CAPTURE_ONLY=1 MACBOX_PIPELINE_SKIP=1 sh %s/tools/macos/run.sh run --execute' "$ROOT"
+                [ -n "$PB_CONSOLE" ] && printf ' --console %s' "$PB_CONSOLE"
+                printf ' %s\n' "$PB_CAPTURE_EXE"
+            fi
+            printf '  Phase 2 (offline): MACBOX_PREBUILD=1 MACBOX_GAME_MODE=0 sh %s/tools/macos/run.sh prebuild' "$ROOT"
+            [ -n "$PB_JOBS" ] && printf ' --jobs %s' "$PB_JOBS"
+            [ "$PB_EARLY_ONLY" -eq 1 ] && printf ' --early-only'
+            [ "$PB_COMPUTE_ONLY" -eq 1 ] && printf ' --compute-only'
+            [ -n "$PB_LIMIT" ] && printf ' --limit %s' "$PB_LIMIT"
+            [ "$PB_REBUILD" -eq 1 ] && printf ' --rebuild'
+            [ "$PB_STATUS" -eq 1 ] && printf ' --status'
+            for extra in "$@"; do
+                printf ' %s' "$extra"
+            done
+            printf '\n'
+            exit 0
+        fi
+        if [ -n "$PB_CAPTURE_EXE" ]; then
+            CAPTURE_LOG="$(mktemp -t macbox-capture.XXXXXX.log)"
+            CAP_PID=""
+            cap_cleanup() {
+                if [ -n "$CAP_PID" ] && kill -0 "$CAP_PID" 2>/dev/null; then
+                    kill -TERM "$CAP_PID" 2>/dev/null || true
+                    wait "$CAP_PID" 2>/dev/null || true
+                fi
+                rm -f "$CAPTURE_LOG"
+            }
+            trap cap_cleanup EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            echo "macbox prebuild: Phase 1 — capturing PSO blueprints from $PB_CAPTURE_EXE (timeout=${PB_CAPTURE_TIMEOUT}s)..."
+            if [ -n "$PB_CONSOLE" ]; then
+                MACBOX_GPU="${MACBOX_GPU:-metal}" \
+                MACBOX_PSO_BLUEPRINTS=1 \
+                MACBOX_PSO_CAPTURE_ONLY=1 \
+                MACBOX_PIPELINE_SKIP=1 \
+                MACBOX_MUTE="$PB_MUTE" \
+                MACBOX_LOG=info \
+                MACBOX_METAL_RETINA=0 \
+                MACBOX_WINDOW_MAX="${MACBOX_WINDOW_MAX:-1280x720}" \
+                  sh "$ROOT/tools/macos/run.sh" run --execute --console "$PB_CONSOLE" "$PB_CAPTURE_EXE" >"$CAPTURE_LOG" 2>&1 &
+            else
+                MACBOX_GPU="${MACBOX_GPU:-metal}" \
+                MACBOX_PSO_BLUEPRINTS=1 \
+                MACBOX_PSO_CAPTURE_ONLY=1 \
+                MACBOX_PIPELINE_SKIP=1 \
+                MACBOX_MUTE="$PB_MUTE" \
+                MACBOX_LOG=info \
+                MACBOX_METAL_RETINA=0 \
+                MACBOX_WINDOW_MAX="${MACBOX_WINDOW_MAX:-1280x720}" \
+                  sh "$ROOT/tools/macos/run.sh" run --execute "$PB_CAPTURE_EXE" >"$CAPTURE_LOG" 2>&1 &
+            fi
+            CAP_PID=$!
+            ESC="$(printf '\033')"
+            cap_plain() { sed "s/${ESC}\[[0-9;]*m//g" "$CAPTURE_LOG" 2>/dev/null; }
+            CAP_ELAPSED=0
+            CAP_IDLE=0
+            CAP_LAST=""
+            while kill -0 "$CAP_PID" 2>/dev/null && [ "$CAP_ELAPSED" -lt "$PB_CAPTURE_TIMEOUT" ]; do
+                sleep 3
+                CAP_ELAPSED=$((CAP_ELAPSED + 3))
+                CAP_LINE=$(cap_plain | grep -o 'blueprints=[0-9]* containers=[0-9]*' | tail -n 1 || true)
+                if [ -n "$CAP_LINE" ] && [ "$CAP_LINE" != "$CAP_LAST" ]; then
+                    echo "  [${CAP_ELAPSED}s] captured $CAP_LINE"
+                    CAP_LAST="$CAP_LINE"
+                    CAP_IDLE=0
+                elif [ -n "$CAP_LINE" ]; then
+                    CAP_IDLE=$((CAP_IDLE + 3))
+                fi
+                if [ -n "$CAP_LAST" ] && [ "$CAP_IDLE" -ge 15 ]; then
+                    echo "macbox prebuild: blueprint capture stabilized ($CAP_LAST); stopping title cleanly..."
+                    break
+                fi
+            done
+            if kill -0 "$CAP_PID" 2>/dev/null; then
+                kill -TERM "$CAP_PID" 2>/dev/null || true
+                wait "$CAP_PID" 2>/dev/null || true
+            else
+                wait "$CAP_PID" 2>/dev/null || true
+            fi
+            CAP_PID=""
+            rm -f "$CAPTURE_LOG"
+            trap - EXIT INT TERM
+            echo "macbox prebuild: Phase 2 — compiling pipelines offline (MACBOX_PREBUILD=1)..."
+        fi
+        # Build positional arg list for `gdk-run prebuild` while keeping scan paths intact.
+        set -- "$@"
+        PB_ARGS_COUNT=$#
+        if [ "$PB_STATUS" -eq 1 ]; then set -- --status "$@"; fi
+        if [ "$PB_REBUILD" -eq 1 ]; then set -- --rebuild "$@"; fi
+        if [ -n "$PB_LIMIT" ]; then set -- --limit "$PB_LIMIT" "$@"; fi
+        if [ "$PB_COMPUTE_ONLY" -eq 1 ]; then set -- --compute-only "$@"; fi
+        if [ "$PB_EARLY_ONLY" -eq 1 ]; then set -- --early-only "$@"; fi
+        if [ -n "$PB_JOBS" ]; then set -- --jobs "$PB_JOBS" "$@"; fi
+        _pb_unused=$PB_ARGS_COUNT
+        MACBOX_PREBUILD=1 MACBOX_GAME_MODE=0 exec sh "$ROOT/tools/macos/run.sh" prebuild "$@"
         ;;
     precompile)
         shift

@@ -127,6 +127,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         // container is kept beside its captures, so that a replay can
         // translate it again (one look at a flag without it).
         crate::replay::record::container(&full.to_hex()[..16], bytes);
+        if matches!(stage, "compute" | "vertex" | "pixel" | "mesh") {
+            blueprints::record_container(*full.as_bytes(), bytes);
+        }
         spill(&shader, full.as_bytes());
     }
     #[cfg(not(windows))]
@@ -212,6 +215,27 @@ impl Shader {
             #[cfg(windows)]
             options: None,
             #[cfg(windows)]
+            counted: OnceLock::new(),
+        }
+    }
+
+    /// Lightweight shader stub with hash metadata only (no container bytes),
+    /// for computing `Prebuild` keys without disk I/O.
+    #[cfg(windows)]
+    fn stub(stage: &'static str, full_hash: [u8; 32]) -> Shader {
+        let digest = blake3::Hash::from(full_hash);
+        let hash = digest.to_hex()[..16].to_owned();
+        Shader {
+            stage,
+            cadence: None,
+            hash,
+            debug_name: None,
+            full_hash,
+            size: 0,
+            container: Mutex::new(Vec::new()),
+            spilled: OnceLock::new(),
+            translated: OnceLock::new(),
+            options: None,
             counted: OnceLock::new(),
         }
     }
@@ -1203,8 +1227,11 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let shaders: Vec<Arc<Shader>> = copy("compute", &desc.stage).into_iter().collect();
+    #[cfg(windows)]
+    blueprints::record_compute(&shaders);
     hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
+        shaders,
         #[cfg(windows)]
         None,
         &[desc.stage.code],
@@ -1281,8 +1308,12 @@ pub(crate) extern "system" fn create_stream(
     }
     // SAFETY: the title passes a whole stream.
     let stream = unsafe { std::slice::from_raw_parts(desc.stream, desc.size) };
-    #[allow(unused_variables)]
-    let (shaders, graphics) = read_stream(stream, copy);
+    #[allow(unused_variables, unused_mut)]
+    let (shaders, mut graphics) = read_stream_raw(stream, copy);
+    #[cfg(windows)]
+    blueprints::record_graphics(&shaders, &graphics);
+    #[cfg(windows)]
+    no_depth_write::apply(&shaders, &mut graphics);
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -1299,9 +1330,8 @@ type Graphics = host::GraphicsState;
 type Graphics = ();
 
 /// A stream's shaders (each made by `shader` from its stage and bytecode)
-/// and graphics state. Its pointers (shader code, input elements) must be
-/// valid: the title's own, or the pre-build's.
-fn read_stream(
+/// and graphics state, before `no_depth_write` overrides.
+fn read_stream_raw(
     stream: &[u8],
     shader: impl Fn(&'static str, &Bytecode) -> Option<Arc<Shader>>,
 ) -> (Vec<Arc<Shader>>, Graphics) {
@@ -1335,6 +1365,19 @@ fn read_stream(
         };
         at += size;
     }
+    (shaders, graphics)
+}
+
+/// A stream's shaders (each made by `shader` from its stage and bytecode)
+/// and graphics state. Its pointers (shader code, input elements) must be
+/// valid: the title's own, or the pre-build's.
+#[cfg(any(windows, test))]
+fn read_stream(
+    stream: &[u8],
+    shader: impl Fn(&'static str, &Bytecode) -> Option<Arc<Shader>>,
+) -> (Vec<Arc<Shader>>, Graphics) {
+    #[allow(unused_mut)]
+    let (shaders, mut graphics) = read_stream_raw(stream, shader);
     // mac (`MACBOX_NO_DEPTH_WRITE`, off by default): listed pixel shaders'
     // pipelines get no depth write.
     #[cfg(windows)]
@@ -1360,6 +1403,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+pub mod blueprints;
+#[cfg(windows)]
 mod builder;
 #[cfg(windows)]
 pub(crate) mod host;
@@ -1379,6 +1424,24 @@ mod screen;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 
+#[cfg(windows)]
+static PREBUILD_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables offline archive-only prebuild mode for this process (must be called
+/// before the Metal bridge initializes).
+#[cfg(windows)]
+pub fn enable_prebuild_mode() {
+    PREBUILD_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether offline archive-only prebuild mode is active (via
+/// [`enable_prebuild_mode`] or `MACBOX_PREBUILD=1`).
+#[cfg(windows)]
+pub(crate) fn prebuild_mode() -> bool {
+    PREBUILD_MODE.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
@@ -1390,6 +1453,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
             let _ = SPILL_DIR.set(spill);
         }
     }
+    blueprints::init(dir.clone());
     library::use_pipeline_cache(dir);
 }
 
@@ -1404,7 +1468,7 @@ static METAL_FLUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(windows)]
 fn flush_metal_archives(force: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    if !force && std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1") {
+    if !force && prebuild_mode() {
         // In `MACBOX_PREBUILD=1` mode, `metal-bridge.sh`'s parallel archive
         // builder slots self-serialize full 200-pipeline shards automatically;
         // skip mid-run force flushes so we don't stall workers or write tiny shards.
@@ -1452,10 +1516,79 @@ fn flush_metal_archives(force: bool) {
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    blueprints::flush();
     if crate::metal::on() {
         flush_metal_archives(true);
     }
     library::save(true);
+}
+
+/// Scoped shader deduplication pool for offline prebuilds: shares one
+/// `Arc<Shader>` (and therefore one `OnceLock<Option<Translated>>`) across all
+/// pipelines referencing the same `(stage, blake3)` container, then evicts the
+/// entry as soon as its last pipeline finishes so memory stays bounded.
+#[cfg(windows)]
+pub struct PrebuildShaderPool {
+    entries: Mutex<HashMap<(&'static str, [u8; 32]), (Option<Arc<Shader>>, usize)>>,
+}
+
+#[cfg(windows)]
+impl PrebuildShaderPool {
+    pub fn new(use_counts: HashMap<(&'static str, [u8; 32]), usize>) -> Self {
+        let entries = use_counts
+            .into_iter()
+            .filter(|&(_, n)| n > 0)
+            .map(|(k, n)| (k, (None, n)))
+            .collect();
+        Self {
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        stage: &'static str,
+        hash: [u8; 32],
+        load: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<Shader>> {
+        let key = (stage, hash);
+        {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((Some(arc), _)) = guard.get(&key) {
+                return Some(arc.clone());
+            }
+        }
+        let bytes = load()?;
+        let digest = blake3::Hash::from(hash);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((slot, _)) = guard.get_mut(&key) {
+            return Some(
+                slot.get_or_insert_with(|| Arc::new(Shader::with_hash(stage, &bytes, digest)))
+                    .clone(),
+            );
+        }
+        Some(Arc::new(Shader::with_hash(stage, &bytes, digest)))
+    }
+
+    /// Decrements remaining uses for each shader in `p`, dropping shaders whose
+    /// final queued pipeline has finished.
+    pub fn release(&self, p: &Prebuild) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for s in &p.shaders {
+            let key = (s.stage, s.full_hash);
+            if let Some((_, rem)) = guard.get_mut(&key) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    guard.remove(&key);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_entries(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
@@ -1500,6 +1633,60 @@ impl Prebuild {
         }
     }
 
+    /// Fast key computation for a compute pipeline without reading its container.
+    pub fn compute_key(hash: [u8; 32]) -> String {
+        let stub = Arc::new(Shader::stub("compute", hash));
+        make::key(&[stub], None)
+    }
+
+    /// Fast key computation for a graphics blueprint without reading its shader
+    /// containers (reconstructs `GraphicsState` and applies `no_depth_write`).
+    pub fn graphics_blueprint_key(
+        stages: &[(&'static str, [u8; 32])],
+        state_bytes: &[u8],
+    ) -> Option<String> {
+        let stubs: Vec<Arc<Shader>> = stages
+            .iter()
+            .map(|&(stage, hash)| Arc::new(Shader::stub(stage, hash)))
+            .collect();
+        let mut graphics = host::GraphicsState::decode(state_bytes)?;
+        no_depth_write::apply(&stubs, &mut graphics);
+        Some(make::key(&stubs, Some(&graphics)))
+    }
+
+    /// Builds a compute `Prebuild` sharing its `Arc<Shader>` through `pool`.
+    pub fn compute_pooled(
+        hash: [u8; 32],
+        load: impl FnOnce() -> Option<Vec<u8>>,
+        pool: &PrebuildShaderPool,
+    ) -> Option<Prebuild> {
+        let cs = pool.get_or_init("compute", hash, load)?;
+        Some(Prebuild {
+            shaders: vec![cs],
+            graphics: None,
+        })
+    }
+
+    /// Builds a graphics `Prebuild` from a recorded blueprint, sharing its
+    /// `Arc<Shader>`s through `pool`.
+    pub fn graphics_blueprint_pooled(
+        stages: &[(&'static str, [u8; 32])],
+        state_bytes: &[u8],
+        mut load: impl FnMut([u8; 32]) -> Option<Vec<u8>>,
+        pool: &PrebuildShaderPool,
+    ) -> Option<Prebuild> {
+        let mut shaders = Vec::with_capacity(stages.len());
+        for &(stage, hash) in stages {
+            shaders.push(pool.get_or_init(stage, hash, || load(hash))?);
+        }
+        let mut graphics = host::GraphicsState::decode(state_bytes)?;
+        no_depth_write::apply(&shaders, &mut graphics);
+        Some(Prebuild {
+            shaders,
+            graphics: Some(Box::new(graphics)),
+        })
+    }
+
     /// What a run lists the pipeline by (its early list).
     pub fn key(&self) -> String {
         make::key(&self.shaders, self.graphics.as_deref())
@@ -1521,7 +1708,7 @@ impl Prebuild {
         let quiet = tracing::Dispatch::none();
         if crate::metal::on() {
             let made = tracing::dispatcher::with_default(&quiet, || {
-                metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+                metal::MetalPipeline::new_for_prebuild(&self.shaders, self.graphics.as_deref())
             });
             return match made {
                 Some(p) => {
@@ -1602,6 +1789,18 @@ pub fn prebuilt(key: &str) -> bool {
 #[cfg(windows)]
 pub fn wanted_early(key: &str) -> bool {
     library::wanted_early(key)
+}
+
+/// Number of pipeline keys currently recorded as prebuilt for the active tag.
+#[cfg(windows)]
+pub fn prebuilt_count() -> usize {
+    library::prebuilt_count()
+}
+
+/// Number of pipeline keys listed in `early-pipelines.txt`.
+#[cfg(windows)]
+pub fn early_count() -> usize {
+    library::early_count()
 }
 
 #[cfg(test)]
@@ -1889,6 +2088,118 @@ mod tests {
         put(&mut stream, 0x1e0, 10 | 2 << 32);
         // SAFETY: as above.
         assert_ne!(unsafe { Prebuild::graphics(&stream) }.key(), title.host.key);
+    }
+
+    /// `GraphicsState::encode` / `decode` and `Prebuild::graphics_blueprint_*`
+    /// preserve every field so offline blueprint prebuilds produce the exact
+    /// same `describe()` and key as live `create_stream`.
+    #[cfg(windows)]
+    #[test]
+    fn graphics_state_round_trips_through_blueprint_with_identical_key_and_describe() {
+        let (vs, ps) = (b"DXBC_VS_ROUNDTRIP_TEST_BYTES", b"DXBC_PS_ROUNDTRIP_TEST_BYTES");
+        let name = c"TEXCOORD";
+        let mut element = [0u8; 32];
+        element[..8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+        for (i, w) in [2u32, 16, 1, 8, 1, 4].iter().enumerate() {
+            element[8 + 4 * i..12 + 4 * i].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut stream = vec![0u8; 0x2b0];
+        let put = |s: &mut Vec<u8>, at: usize, v: u64| {
+            s[at..at + 8].copy_from_slice(&v.to_le_bytes())
+        };
+        let kinds = [(0x10, 1), (0x28, 2), (0x88, 8)];
+        for (at, kind) in kinds.into_iter().chain([(0x210, 21), (0x250, 17)]) {
+            put(&mut stream, at, kind);
+        }
+        put(&mut stream, 0x18, vs.as_ptr() as u64);
+        put(&mut stream, 0x20, vs.len() as u64);
+        put(&mut stream, 0x30, ps.as_ptr() as u64);
+        put(&mut stream, 0x38, ps.len() as u64);
+        put(&mut stream, 0x8c, 1 << 32); // independent blend
+        put(&mut stream, 0x1d8, 9 | 0xffff_ffff << 32);
+        put(&mut stream, 0x1e0, 10 | 3 << 32); // solid fill
+        put(&mut stream, 0x254, 1);
+        put(&mut stream, 0x260, 12);
+        put(&mut stream, 0x268, element.as_ptr() as u64);
+        put(&mut stream, 0x270, 1);
+        put(&mut stream, 0x278, 14 | 3 << 32); // triangle
+        put(&mut stream, 0x280, 15 | 87 << 32); // BGRA8
+        put(&mut stream, 0x2a0, 1 << 32); // 1 RT
+        put(&mut stream, 0x2a8, 16 | 40 << 32); // D32_FLOAT
+
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        let title = pipeline(p);
+        let orig_state = title.host.graphics.as_deref().unwrap();
+
+        let mut encoded = Vec::new();
+        orig_state.encode(&mut encoded);
+        let decoded = host::GraphicsState::decode(&encoded).expect("decode GraphicsState");
+        assert_eq!(decoded.describe(), orig_state.describe());
+        // Truncated or padded buffers must be rejected cleanly.
+        assert!(host::GraphicsState::decode(&encoded[..encoded.len() - 1]).is_none());
+        let mut extra = encoded.clone();
+        extra.push(0);
+        assert!(host::GraphicsState::decode(&extra).is_none());
+
+        let vs_hash = *blake3::hash(vs).as_bytes();
+        let ps_hash = *blake3::hash(ps).as_bytes();
+        let stages = [("vertex", vs_hash), ("pixel", ps_hash)];
+        let fast_key = Prebuild::graphics_blueprint_key(&stages, &encoded).expect("fast key");
+        assert_eq!(fast_key, title.host.key);
+
+        let mut counts = HashMap::new();
+        counts.insert(("vertex", vs_hash), 1);
+        counts.insert(("pixel", ps_hash), 1);
+        let pool = PrebuildShaderPool::new(counts);
+        let pre = Prebuild::graphics_blueprint_pooled(
+            &stages,
+            &encoded,
+            |h| {
+                if h == vs_hash {
+                    Some(vs.to_vec())
+                } else if h == ps_hash {
+                    Some(ps.to_vec())
+                } else {
+                    None
+                }
+            },
+            &pool,
+        )
+        .expect("pooled graphics prebuild");
+        assert_eq!(pre.key(), title.host.key);
+        assert_eq!(pre.describe(), format!("{:?}\t{}", title.shaders, orig_state.describe()));
+        pool.release(&pre);
+        assert_eq!(pool.active_entries(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prebuild_shader_pool_deduplicates_and_evicts_on_last_release() {
+        let bytes = b"DXBC_SHARED_SHADER_CONTAINER".to_vec();
+        let hash = *blake3::hash(&bytes).as_bytes();
+        let mut counts = HashMap::new();
+        counts.insert(("compute", hash), 2);
+        let pool = PrebuildShaderPool::new(counts);
+
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let load = || {
+            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(bytes.clone())
+        };
+        let p1 = Prebuild::compute_pooled(hash, load, &pool).expect("p1");
+        let p2 = Prebuild::compute_pooled(hash, load, &pool).expect("p2");
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1, "shared shader loaded once");
+        assert!(Arc::ptr_eq(&p1.shaders[0], &p2.shaders[0]));
+        assert_eq!(pool.active_entries(), 1);
+        pool.release(&p1);
+        assert_eq!(pool.active_entries(), 1);
+        pool.release(&p2);
+        assert_eq!(pool.active_entries(), 0);
     }
 }
 
