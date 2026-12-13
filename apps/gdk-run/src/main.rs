@@ -134,6 +134,10 @@ enum Command {
         /// Positive worker thread count (default: logical cores).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
+        /// Prebuild every captured pipeline (compute + all graphics), instead of
+        /// the default `early + compute` (or compute-only on a fresh install).
+        #[arg(long)]
+        all: bool,
         /// Only prebuild pipelines listed in early-pipelines.txt.
         #[arg(long)]
         early_only: bool,
@@ -322,6 +326,7 @@ fn main() -> Result<()> {
         Command::Prebuild {
             paths,
             jobs,
+            all,
             early_only,
             compute_only,
             limit,
@@ -333,6 +338,7 @@ fn main() -> Result<()> {
                 prebuild::run(
                     paths,
                     jobs.map(NonZeroUsize::get),
+                    all,
                     early_only,
                     compute_only,
                     limit,
@@ -342,7 +348,7 @@ fn main() -> Result<()> {
             }
             #[cfg(not(windows))]
             {
-                let _ = (paths, jobs, early_only, compute_only, limit, rebuild, status);
+                let _ = (paths, jobs, all, early_only, compute_only, limit, rebuild, status);
                 anyhow::bail!(
                     "prebuild requires the Windows/Wine build; on macOS run ./macbox.sh prebuild or tools/macos/run.sh prebuild"
                 )
@@ -464,6 +470,7 @@ mod tests {
             "prebuild",
             "--jobs",
             "8",
+            "--all",
             "--early-only",
             "--compute-only",
             "--limit",
@@ -476,6 +483,7 @@ mod tests {
             Command::Prebuild {
                 paths,
                 jobs,
+                all,
                 early_only,
                 compute_only,
                 limit,
@@ -484,6 +492,7 @@ mod tests {
             } => {
                 assert!(paths.is_empty());
                 assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(8));
+                assert!(all);
                 assert!(early_only);
                 assert!(compute_only);
                 assert_eq!(limit, Some(50));

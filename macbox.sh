@@ -123,6 +123,7 @@ case "$1" in
         PB_MUTE="1"
         PB_DRY_RUN=0
         PB_JOBS=""
+        PB_ALL=0
         PB_EARLY_ONLY=0
         PB_COMPUTE_ONLY=0
         PB_LIMIT=""
@@ -135,6 +136,8 @@ case "$1" in
                     PB_JOBS="$2"; shift 2 ;;
                 --jobs=*)
                     PB_JOBS="${1#*=}"; shift ;;
+                --all)
+                    PB_ALL=1; shift ;;
                 --early-only)
                     PB_EARLY_ONLY=1; shift ;;
                 --compute-only)
@@ -227,6 +230,7 @@ case "$1" in
             fi
             printf '  Phase 2 (offline): MACBOX_PREBUILD=1 MACBOX_GAME_MODE=0 sh %s/tools/macos/run.sh prebuild' "$ROOT"
             [ -n "$PB_JOBS" ] && printf ' --jobs %s' "$PB_JOBS"
+            [ "$PB_ALL" -eq 1 ] && printf ' --all'
             [ "$PB_EARLY_ONLY" -eq 1 ] && printf ' --early-only'
             [ "$PB_COMPUTE_ONLY" -eq 1 ] && printf ' --compute-only'
             [ -n "$PB_LIMIT" ] && printf ' --limit %s' "$PB_LIMIT"
@@ -314,6 +318,7 @@ case "$1" in
         if [ -n "$PB_LIMIT" ]; then set -- --limit "$PB_LIMIT" "$@"; fi
         if [ "$PB_COMPUTE_ONLY" -eq 1 ]; then set -- --compute-only "$@"; fi
         if [ "$PB_EARLY_ONLY" -eq 1 ]; then set -- --early-only "$@"; fi
+        if [ "$PB_ALL" -eq 1 ]; then set -- --all "$@"; fi
         if [ -n "$PB_JOBS" ]; then set -- --jobs "$PB_JOBS" "$@"; fi
         _pb_unused=$PB_ARGS_COUNT
         MACBOX_PREBUILD=1 MACBOX_GAME_MODE=0 exec sh "$ROOT/tools/macos/run.sh" prebuild "$@"

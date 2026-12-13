@@ -27,6 +27,99 @@ struct Job {
     source: JobSource,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    All,
+    EarlyOnly,
+    ComputeOnly,
+    EarlyComputeOnly,
+    DefaultEarlyAndCompute,
+    DefaultColdCompute,
+}
+
+impl Scope {
+    fn resolve(all: bool, early_only: bool, compute_only: bool, has_early: bool) -> Self {
+        if all {
+            Self::All
+        } else if early_only && compute_only {
+            Self::EarlyComputeOnly
+        } else if early_only {
+            Self::EarlyOnly
+        } else if compute_only {
+            Self::ComputeOnly
+        } else if has_early {
+            Self::DefaultEarlyAndCompute
+        } else {
+            Self::DefaultColdCompute
+        }
+    }
+
+    fn matches(self, is_compute: bool, is_early: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::EarlyOnly => is_early,
+            Self::ComputeOnly | Self::DefaultColdCompute => is_compute,
+            Self::EarlyComputeOnly => is_compute && is_early,
+            Self::DefaultEarlyAndCompute => is_compute || is_early,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::EarlyOnly => "early-only",
+            Self::ComputeOnly => "compute-only",
+            Self::EarlyComputeOnly => "early-only + compute-only",
+            Self::DefaultEarlyAndCompute => "default (early + compute)",
+            Self::DefaultColdCompute => "default (compute-only; no early-pipelines.txt yet)",
+        }
+    }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+    if ctrl_type <= 2 {
+        if !INTERRUPTED.swap(true, Ordering::Relaxed) {
+            eprintln!("\nprebuild: interrupt received; finishing in-flight shaders and saving progress...");
+        }
+        return 1;
+    }
+    0
+}
+
+struct CtrlGuard;
+
+impl CtrlGuard {
+    fn install() -> Self {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        // SAFETY: `ctrl_handler` has the exact `PHANDLER_ROUTINE` signature
+        // and only touches an atomic flag and stderr.
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
+        Self
+    }
+}
+
+impl Drop for CtrlGuard {
+    fn drop(&mut self) {
+        // SAFETY: removes the handler installed in `CtrlGuard::install`.
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 0);
+        }
+    }
+}
+
 fn default_threads(jobs: Option<usize>) -> usize {
     if let Some(n) = jobs {
         return n.max(1);
@@ -87,9 +180,11 @@ fn scan_compute_containers(paths: &[PathBuf]) -> Vec<([u8; 32], Vec<u8>)> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     paths: Vec<PathBuf>,
     jobs: Option<usize>,
+    all: bool,
     early_only: bool,
     compute_only: bool,
     limit: Option<usize>,
@@ -113,15 +208,25 @@ pub fn run(
         scan_compute_containers(&paths)
     };
 
+    let early_total = pipeline::early_count();
+    let scope = Scope::resolve(all, early_only, compute_only, early_total > 0);
+
     let mut seen_keys = HashSet::new();
-    let mut total_candidates = 0usize;
+    let mut bp_compute = 0usize;
+    let mut bp_graphics = 0usize;
+    let mut match_compute = 0usize;
+    let mut match_graphics = 0usize;
+    let mut pend_compute = 0usize;
+    let mut pend_graphics = 0usize;
     let mut already_prebuilt = 0usize;
     let mut missing_containers = 0usize;
     let mut todo: Vec<Job> = Vec::new();
 
     for rec in store.blueprints() {
-        if compute_only && !rec.compute {
-            continue;
+        if rec.compute {
+            bp_compute += 1;
+        } else {
+            bp_graphics += 1;
         }
         let key = if rec.compute {
             Prebuild::compute_key(rec.stages[0].1)
@@ -138,10 +243,14 @@ pub fn run(
             continue;
         }
         let is_early = pipeline::wanted_early(&key);
-        if early_only && !is_early {
+        if !scope.matches(rec.compute, is_early) {
             continue;
         }
-        total_candidates += 1;
+        if rec.compute {
+            match_compute += 1;
+        } else {
+            match_graphics += 1;
+        }
         if !rebuild && pipeline::prebuilt(&key) {
             already_prebuilt += 1;
             continue;
@@ -167,6 +276,11 @@ pub fn run(
         } else {
             2
         };
+        if rec.compute {
+            pend_compute += 1;
+        } else {
+            pend_graphics += 1;
+        }
         todo.push(Job {
             priority,
             est_bytes,
@@ -180,14 +294,15 @@ pub fn run(
             continue;
         }
         let is_early = pipeline::wanted_early(&key);
-        if early_only && !is_early {
+        if !scope.matches(true, is_early) {
             continue;
         }
-        total_candidates += 1;
+        match_compute += 1;
         if !rebuild && pipeline::prebuilt(&key) {
             already_prebuilt += 1;
             continue;
         }
+        pend_compute += 1;
         todo.push(Job {
             priority: if is_early { 0 } else { 1 },
             est_bytes: bytes.len(),
@@ -195,15 +310,19 @@ pub fn run(
         });
     }
 
+    let total_candidates = match_compute + match_graphics;
+    let total_blueprints = store.blueprints().len();
+
     if status {
         println!("blueprints_dir   {}", store.dir().display());
-        println!("blueprints       {}", store.blueprints().len());
+        println!("blueprints       {total_blueprints} (compute={bp_compute}, graphics={bp_graphics})");
         println!("containers       {}", store.containers_len());
-        println!("early_pipelines  {}", pipeline::early_count());
+        println!("early_pipelines  {early_total}");
         println!("prebuilt_cached  {}", pipeline::prebuilt_count());
-        println!("matching         {total_candidates}");
+        println!("scope            {}", scope.label());
+        println!("matching         {total_candidates} (compute={match_compute}, graphics={match_graphics})");
         println!("already_prebuilt {already_prebuilt}");
-        println!("pending          {}", todo.len());
+        println!("pending          {} (compute={pend_compute}, graphics={pend_graphics})", todo.len());
         if missing_containers > 0 {
             println!("missing_shaders  {missing_containers}");
         }
@@ -213,7 +332,7 @@ pub fn run(
         return Ok(());
     }
 
-    if total_candidates == 0 {
+    if total_blueprints == 0 && total_candidates == 0 {
         anyhow::bail!(
             "no PSO blueprints found in {}; launch your title once or run './macbox.sh prebuild --capture <title.exe>' to capture blueprints first",
             store.dir().display()
@@ -222,8 +341,14 @@ pub fn run(
 
     if todo.is_empty() {
         println!(
-            "prebuild: all {already_prebuilt} matching pipelines are already prebuilt (use --rebuild to force)"
+            "prebuild [{}]: all {already_prebuilt} matching pipelines are already prebuilt (use --rebuild to force)",
+            scope.label()
         );
+        if scope == Scope::DefaultColdCompute && bp_graphics > 0 {
+            println!(
+                "prebuild: tip: play once to populate early-pipelines.txt, then re-run prebuild to compile used graphics pipelines offline too (or pass --all for all {total_blueprints} captured pipelines)"
+            );
+        }
         if let Some(summary) = pipeline::metal_archive_summary() {
             println!("metal_archive    {summary}");
         }
@@ -254,14 +379,16 @@ pub fn run(
     let total = todo.len();
     let threads = default_threads(jobs).min(total).max(1);
     println!(
-        "prebuild: building {total} pipelines ({already_prebuilt} already cached, {missing_containers} missing shaders) on {threads} threads..."
+        "prebuild [{}]: building {total} pipelines (compute={pend_compute}, graphics={pend_graphics}; {already_prebuilt} already cached, {missing_containers} missing shaders) on {threads} threads...",
+        scope.label()
     );
 
+    let _ctrl_guard = CtrlGuard::install();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let built = AtomicUsize::new(0);
     let refused = AtomicUsize::new(0);
-    let finished = AtomicBool::new(false);
+    let active_workers = AtomicUsize::new(threads);
     let reasons: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
     std::thread::scope(|s| {
@@ -269,7 +396,10 @@ pub fn run(
         for _ in 0..threads {
             workers.push(s.spawn(|| {
                 let mut pack = store.open_pack().ok();
-                while let Some(job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while !INTERRUPTED.load(Ordering::Relaxed) {
+                    let Some(job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
                     let pre = match &job.source {
                         JobSource::Blueprint(rec) => {
                             if rec.compute {
@@ -328,11 +458,12 @@ pub fn run(
                     pool.release(&pre);
                     done.fetch_add(1, Ordering::Relaxed);
                 }
+                active_workers.fetch_sub(1, Ordering::Relaxed);
             }));
         }
 
         let mut last_done = 0usize;
-        while !finished.load(Ordering::Relaxed) {
+        while active_workers.load(Ordering::Relaxed) > 0 {
             std::thread::sleep(Duration::from_secs(1));
             let d = done.load(Ordering::Relaxed);
             let b = built.load(Ordering::Relaxed);
@@ -347,7 +478,7 @@ pub fn run(
                 last_done = d;
             }
             if d >= total {
-                finished.store(true, Ordering::Relaxed);
+                break;
             }
         }
 
@@ -361,9 +492,20 @@ pub fn run(
     let built = built.into_inner();
     let refused = refused.into_inner();
     let (sh_hits, sh_misses) = gdk_gpu::shader_cache::counts();
-    println!(
-        "prebuild done in {elapsed:.1}s: built={built}, already_prebuilt={already_prebuilt}, refused={refused}, shaders=(cached={sh_hits}, translated={sh_misses})"
-    );
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        println!(
+            "prebuild interrupted after {elapsed:.1}s (progress saved): built={built}, already_prebuilt={already_prebuilt}, refused={refused}, shaders=(cached={sh_hits}, translated={sh_misses})"
+        );
+    } else {
+        println!(
+            "prebuild done in {elapsed:.1}s: built={built}, already_prebuilt={already_prebuilt}, refused={refused}, shaders=(cached={sh_hits}, translated={sh_misses})"
+        );
+        if scope == Scope::DefaultColdCompute && bp_graphics > 0 {
+            println!(
+                "prebuild: tip: play once to populate early-pipelines.txt, then re-run prebuild to compile used graphics pipelines offline too (or pass --all for all {total_blueprints} captured pipelines)"
+            );
+        }
+    }
     let reasons = reasons.into_inner().unwrap_or_else(|e| e.into_inner());
     if !reasons.is_empty() {
         let mut sorted: Vec<_> = reasons.into_iter().collect();
@@ -377,4 +519,35 @@ pub fn run(
         println!("metal_archive    {summary}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scope;
+
+    #[test]
+    fn default_and_explicit_scopes_match_expected_pipelines() {
+        let cold = Scope::resolve(false, false, false, false);
+        assert_eq!(cold, Scope::DefaultColdCompute);
+        assert!(cold.matches(true, false));
+        assert!(!cold.matches(false, false));
+
+        let warm = Scope::resolve(false, false, false, true);
+        assert_eq!(warm, Scope::DefaultEarlyAndCompute);
+        assert!(warm.matches(true, false));
+        assert!(warm.matches(false, true));
+        assert!(!warm.matches(false, false));
+
+        let all = Scope::resolve(true, false, false, false);
+        assert_eq!(all, Scope::All);
+        assert!(all.matches(false, false));
+
+        let early = Scope::resolve(false, true, false, true);
+        assert!(early.matches(false, true));
+        assert!(!early.matches(true, false));
+
+        let comp = Scope::resolve(false, false, true, true);
+        assert!(comp.matches(true, false));
+        assert!(!comp.matches(false, true));
+    }
 }

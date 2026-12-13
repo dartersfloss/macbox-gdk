@@ -55,7 +55,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
             tracing::warn!(
                 dir = %sub.display(),
                 "shader cache is empty for this translator build: expect hitches on this run; \
-                 `macbox.sh run --prewarm` with your usual flags fills it ahead of play"
+                 `./macbox.sh prebuild` (or `./macbox.sh prebuild --capture <title.exe>` on a first run) fills it offline ahead of play"
             );
         }
     }
