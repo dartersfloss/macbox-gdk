@@ -100,7 +100,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 40
+#define ABI 41
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4518,7 +4518,7 @@ static void ap_enqueue(struct ap_job job)
     pthread_mutex_unlock(&ap_lock);
 }
 
-struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns, wait_compute; };
 static NTSTATUS present(void *p)
 {
     pcore_promote_thread_once();
@@ -4650,6 +4650,13 @@ static NTSTATUS present(void *p)
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
+                                }
+                                if (a->wait_compute > 0 && compute_event) {
+                                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                                    u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+                                    if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                                        [cb_interp encodeWaitForEvent:compute_event value:c_wait];
+                                    }
                                 }
                                 u64 slot_wait_val = ap_slot_done_val[slot];
                                 if (ap_slot_done_val[slot] > 0) {
@@ -4961,6 +4968,13 @@ static NTSTATUS present(void *p)
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
                                 }
+                                if (a->wait_compute > 0 && compute_event) {
+                                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                                    u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+                                    if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                                        [cb_interp encodeWaitForEvent:compute_event value:c_wait];
+                                    }
+                                }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
                                 rfence_armed = 0;
@@ -5148,6 +5162,13 @@ static NTSTATUS present(void *p)
         id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
         if (queue_order_event && queue_order_seq > 0) {
             order_wait(commands, queue_order_seq);
+        }
+        if (a->wait_compute > 0 && compute_event) {
+            u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+            u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+            if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                [commands encodeWaitForEvent:compute_event value:c_wait];
+            }
         }
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_cal_cur != nil, 0)) {

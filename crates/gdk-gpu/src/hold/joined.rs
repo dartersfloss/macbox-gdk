@@ -173,8 +173,8 @@ enum Decision {
 /// The piece being gathered.
 struct Piece<S> {
     segments: Vec<(S, bool)>,
-    /// Signals behind it, delivered once it has run.
-    signals: Vec<(usize, u64)>,
+    /// Signals behind it `(queue, fence, value)`, delivered once it has run.
+    signals: Vec<(usize, usize, u64)>,
     /// Its queue, `None` once it holds several (meaningful when not empty).
     of: Option<usize>,
     /// The queue of its last segment.
@@ -190,8 +190,12 @@ impl<S> Piece<S> {
             done.pieces += 1;
         }
         self.last = None;
-        for (fence, value) in self.signals.drain(..) {
-            (w.signal)(fence, value);
+        for (sig_queue, fence, value) in self.signals.drain(..) {
+            if let Some(ls) = w.joining.as_mut().and_then(|j| j.lane_sync.as_mut()) {
+                (ls.signal_from)(sig_queue, fence, value);
+            } else {
+                (w.signal)(fence, value);
+            }
         }
     }
 }
@@ -210,6 +214,9 @@ impl<S> Held<S> {
                 // barrier.
                 let mut fenced = false;
                 loop {
+                    let other_lane = !piece.segments.is_empty()
+                        && w.joining.as_ref().is_some_and(|j| j.lane_sync.is_some())
+                        && piece.last.is_some_and(|prev| prev != queue);
                     let mut behind = items.iter_mut();
                     let decision = match behind.next() {
                         None => Decision::Blocked,
@@ -245,7 +252,7 @@ impl<S> Held<S> {
                                 Verdict::Ready { via, unknown } => {
                                     let crosses = !piece.segments.is_empty()
                                         && (piece.last != Some(queue) || via > 0 || fenced);
-                                    if crosses && !can_join(&piece.segments, head) {
+                                    if other_lane || (crosses && !can_join(&piece.segments, head)) {
                                         Decision::GiveFirst
                                     } else {
                                         done.unknown += unknown;
@@ -257,12 +264,22 @@ impl<S> Held<S> {
                                 }
                             }
                         }
-                        Some((Item::Signal(..), ..)) => Decision::Signal,
+                        Some((Item::Signal(..), ..)) => {
+                            if other_lane {
+                                Decision::GiveFirst
+                            } else {
+                                Decision::Signal
+                            }
+                        }
                         Some((Item::FenceWait(fence, value), _, fresh)) => {
                             if (w.fence)(*fence) >= *value {
                                 Decision::FenceWait { by_piece: false }
-                            } else if piece.signals.iter().any(|&(f, v)| f == *fence && v >= *value) {
-                                Decision::FenceWait { by_piece: true }
+                            } else if piece.signals.iter().any(|&(_, f, v)| f == *fence && v >= *value) {
+                                if other_lane {
+                                    Decision::GiveFirst
+                                } else {
+                                    Decision::FenceWait { by_piece: true }
+                                }
                             } else {
                                 *fresh = false;
                                 Decision::Blocked
@@ -279,7 +296,19 @@ impl<S> Held<S> {
                         }
                         Decision::Segment { barrier, via } => {
                             moved = true;
-                            if let Some((Item::Segment(s, _), ..)) = items.pop_front() {
+                            if let Some((Item::Segment(s, waits), ..)) = items.pop_front() {
+                                if !waits.is_empty()
+                                    && let Some(joining) = w.joining.as_mut()
+                                    && let Some(ls) = joining.lane_sync.as_mut()
+                                {
+                                    let leaves = joining.leaves;
+                                    for wait in &waits {
+                                        let in_piece = piece.segments.iter().rev().any(|(seg, _)| leaves(seg, wait).is_some());
+                                        if !in_piece {
+                                            (ls.on_pending_value_wait)(queue, wait);
+                                        }
+                                    }
+                                }
                                 if piece.segments.is_empty() {
                                     piece.of = Some(queue);
                                 } else {
@@ -301,18 +330,25 @@ impl<S> Held<S> {
                             moved = true;
                             if let Some((Item::Signal(fence, value), ..)) = items.pop_front() {
                                 if piece.segments.is_empty() {
-                                    (w.signal)(fence, value);
+                                    if let Some(ls) = w.joining.as_mut().and_then(|j| j.lane_sync.as_mut()) {
+                                        (ls.signal_from)(queue, fence, value);
+                                    } else {
+                                        (w.signal)(fence, value);
+                                    }
                                 } else {
-                                    piece.signals.push((fence, value));
+                                    piece.signals.push((queue, fence, value));
                                 }
                             }
                         }
                         Decision::FenceWait { by_piece } => {
                             moved = true;
-                            items.pop_front();
-                            if by_piece {
-                                done.fences_by_piece += 1;
-                                fenced = true;
+                            if let Some((Item::FenceWait(fence, value), ..)) = items.pop_front() {
+                                if by_piece {
+                                    done.fences_by_piece += 1;
+                                    fenced = true;
+                                } else if let Some(ls) = w.joining.as_mut().and_then(|j| j.lane_sync.as_mut()) {
+                                    (ls.on_fence_wait)(queue, fence, value);
+                                }
                             }
                         }
                     }
@@ -444,7 +480,13 @@ mod tests {
             owed: &mut owed,
             ahead: false,
             met_ahead: &|_| false,
-            joining: Some(Joining { leaves: &leaves, pending_leaves: None, can_join: &can_join, run: &mut run }),
+            joining: Some(Joining {
+                leaves: &leaves,
+                pending_leaves: None,
+                can_join: &can_join,
+                run: &mut run,
+                lane_sync: None,
+            }),
         })
     }
 
@@ -645,5 +687,96 @@ mod tests {
         let p = pump(&mut held, &fake, 64);
         assert_eq!(fake.borrow().log, ["q*: draw |depth"]);
         assert_eq!((p.pieces, p.met_by_piece, p.waited.len()), (1, 1, 0));
+    }
+
+    #[test]
+    fn lane_sync_splits_cross_lane_piece_and_notifies_fence_and_value_waits() {
+        use super::super::LaneSync;
+
+        let fake = RefCell::new(Fake::default());
+        fake.borrow_mut().writes.insert("c_write", vec![(0x200, 1)]);
+        let mut held = Held::default();
+        // Queue 1 (direct) and Queue 2 (compute):
+        // Queue 2 runs `c_write` + Signal(9, 1); Queue 1 waits on fence (9, 1) and value 0x200 >= 1.
+        held.push(2, Item::Segment("c_write", vec![]));
+        held.push(2, Item::Signal(9, 1));
+        held.push(1, Item::FenceWait(9, 1));
+        held.push(1, Item::Segment("d_read", vec![ge(0x200, 1)]));
+
+        let pending_writes = RefCell::new(HashMap::<u64, u64>::new());
+        let fence_waits = RefCell::new(Vec::<(usize, usize, u64)>::new());
+        let value_waits = RefCell::new(Vec::<(usize, u64)>::new());
+        let signals_from = RefCell::new(Vec::<(usize, usize, u64)>::new());
+
+        let read = |at: u64, _| fake.borrow().memory.get(&at).copied();
+        let fence = |f: usize| fake.borrow().fences.get(&f).copied().unwrap_or(0);
+        let leaves = |s: &&'static str, wait: &ValueWait| -> Option<Option<bool>> {
+            let f = fake.borrow();
+            let &(_, v) = f.writes.get(s)?.iter().rev().find(|&&(at, _)| wait.reads(at, 8))?;
+            Some(wait.holds_for(v))
+        };
+        let pending_leaves = |wait: &ValueWait| -> Option<Option<bool>> {
+            let pw = pending_writes.borrow();
+            let &v = pw.get(&wait.address)?;
+            Some(wait.holds_for(v))
+        };
+        let can_join = |_: &[(&'static str, bool)], _: &&'static str| true;
+        let mut run_one = |_: usize, _: Vec<&'static str>| unreachable!();
+        let mut run = |of: Option<usize>, piece: Vec<(&'static str, bool)>| {
+            let mut f = fake.borrow_mut();
+            let mut line = match of {
+                Some(q) => format!("q{q}:"),
+                None => "q*:".into(),
+            };
+            for (s, _) in piece {
+                line.push(' ');
+                line.push_str(s);
+                if let Some(ws) = f.writes.get(s).cloned() {
+                    for (at, v) in ws {
+                        pending_writes.borrow_mut().insert(at, v);
+                    }
+                }
+            }
+            f.log.push(line);
+        };
+        let mut signal_unused = |_: usize, _: u64| unreachable!("lane_sync should route through signal_from");
+        let mut signal_from = |q: usize, f: usize, v: u64| {
+            fake.borrow_mut().fences.insert(f, v);
+            signals_from.borrow_mut().push((q, f, v));
+        };
+        let mut on_fence_wait = |q: usize, f: usize, v: u64| {
+            fence_waits.borrow_mut().push((q, f, v));
+        };
+        let mut on_pending_value_wait = |q: usize, w: &ValueWait| {
+            value_waits.borrow_mut().push((q, w.address));
+        };
+        let mut owed = |_: &[ValueWait], _: &[&&'static str]| false;
+
+        let p = held.pump(&mut World {
+            read: &read,
+            fence: &fence,
+            run: &mut run_one,
+            signal: &mut signal_unused,
+            owed: &mut owed,
+            ahead: false,
+            met_ahead: &|_| false,
+            joining: Some(Joining {
+                leaves: &leaves,
+                pending_leaves: Some(&pending_leaves),
+                can_join: &can_join,
+                run: &mut run,
+                lane_sync: Some(LaneSync {
+                    on_fence_wait: &mut on_fence_wait,
+                    on_pending_value_wait: &mut on_pending_value_wait,
+                    signal_from: &mut signal_from,
+                }),
+            }),
+        });
+
+        assert_eq!(p.pieces, 2, "cross-lane pieces must not merge");
+        assert_eq!(fake.borrow().log, ["q2: c_write", "q1: d_read"]);
+        assert_eq!(*signals_from.borrow(), vec![(2, 9, 1)]);
+        assert_eq!(*fence_waits.borrow(), vec![(1, 9, 1)]);
+        assert_eq!(*value_waits.borrow(), vec![(1, 0x200)]);
     }
 }

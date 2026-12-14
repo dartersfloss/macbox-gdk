@@ -85,7 +85,7 @@ static int pass_has_inpass_render_split(const u64 *w, u64 words, u64 pos)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
+struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns, wait_other; };
 #include "mtl4_cmd.h"
 static NTSTATUS submit(void *p)
 {
@@ -149,15 +149,29 @@ static NTSTATUS submit(void *p)
         id<MTLCommandBuffer> commands = new_command_buffer(
             target_queue, 0,
             err_info ? [NSString stringWithFormat:@"submit#%llu%s", (unsigned long long)(last_serial + 1), use_compute ? ":compute" : ""] : nil);
-        if (!use_compute && queue_order_event && queue_order_seq > 0) {
-            order_wait(commands, queue_order_seq);
-        } else if (use_compute) {
+        if (!use_compute) {
+            if (queue_order_event && queue_order_seq > 0) {
+                order_wait(commands, queue_order_seq);
+            }
+            if (a->wait_other > 0 && compute_event) {
+                u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                u64 c_wait = a->wait_other < c_max ? a->wait_other : c_max;
+                if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                    [commands encodeWaitForEvent:compute_event value:c_wait];
+                }
+            }
+        } else {
             u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
             if (compute_event && c_ser > 0) {
                 [commands encodeWaitForEvent:compute_event value:c_ser];
             }
+            u64 d_max = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
+            u64 d_wait = a->wait_other < d_max ? a->wait_other : d_max;
             if (last_upload_serial > completed_serial()) {
-                [commands encodeWaitForEvent:event value:last_upload_serial];
+                if (last_upload_serial > d_wait) d_wait = last_upload_serial;
+            }
+            if (d_wait > 0 && event && event.signaledValue < d_wait) {
+                [commands encodeWaitForEvent:event value:d_wait];
             }
             if (rt_tlas_event) {
                 u64 tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
@@ -491,6 +505,13 @@ static NTSTATUS submit(void *p)
 #define WAIT_FOR_MFX_DEPS(cb) do { \
             if (queue_order_event && queue_order_seq > 0) { \
                 order_wait((cb), queue_order_seq); \
+            } \
+            if (!use_compute && a->wait_other > 0 && compute_event) { \
+                u64 _c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire); \
+                u64 _c_wait = a->wait_other < _c_max ? a->wait_other : _c_max; \
+                if (_c_wait > 0 && compute_event.signaledValue < _c_wait) { \
+                    [(cb) encodeWaitForEvent:compute_event value:_c_wait]; \
+                } \
             } \
             if (use_compute) { \
                 if (compute_event && last_compute_serial > 0) { \
@@ -4125,9 +4146,17 @@ static NTSTATUS wait_serial(void *p)
         if (compute_event && c_target > 0) {
             [compute_event waitUntilSignaledValue:c_target timeoutMS:a->timeout_ms];
         }
-        os_unfair_lock_lock(&done_lock);
-        u64 cur = done_contiguous;
-        os_unfair_lock_unlock(&done_lock);
+        u64 wait_goal = d_target > c_target ? d_target : c_target;
+        u64 cur = completed_serial();
+        if (compute_at_wait > 0 && cur < wait_goal && a->timeout_ms > 0
+            && (d_target == 0 || event.signaledValue >= d_target)
+            && (c_target == 0 || !compute_event || compute_event.signaledValue >= c_target)) {
+            u64 deadline = now_ns() + a->timeout_ms * 1000000ull;
+            while (cur < wait_goal && now_ns() < deadline && !gpu_dead()) {
+                usleep(100);
+                cur = completed_serial();
+            }
+        }
         u64 ev_val = event.signaledValue;
         a->done = (compute_at_wait > 0) ? cur : (cur > ev_val ? cur : ev_val);
     }

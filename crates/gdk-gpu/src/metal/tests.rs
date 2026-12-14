@@ -7263,3 +7263,70 @@ fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_s
         m.release(h);
     }
 }
+
+#[test]
+fn async_compute_cross_queue_wait_orders_compute_to_direct_and_direct_to_compute() {
+    let Some(m) = bridge("async_compute_cross_queue_wait_orders_compute_to_direct_and_direct_to_compute") else {
+        return;
+    };
+    const SCRATCH_BYTES: usize = 8 << 20;
+    const ITERS: u32 = 16;
+
+    let scratch_a = m.new_buffer(SCRATCH_BYTES).expect("scratch_a");
+    let scratch_b = m.new_buffer(SCRATCH_BYTES).expect("scratch_b");
+    let src_vals = m.new_buffer(256).expect("src_vals");
+    let shared = m.new_buffer(256).expect("shared");
+    let dst_vals = m.new_buffer(256).expect("dst_vals");
+
+    let errors_before = m.errors();
+    for iter in 0..ITERS {
+        let c_to_d_val = 0xC0DE_0000u32 | iter;
+        let d_to_c_val = 0xD1EC_0000u32 | iter;
+        // SAFETY: shared buffers live until released after `m.wait`.
+        unsafe {
+            *(src_vals.cpu as *mut u32) = c_to_d_val;
+            *(src_vals.cpu as *mut u32).add(1) = d_to_c_val;
+            *(shared.cpu as *mut u32) = 0xDEAD_BEEF;
+            *(dst_vals.cpu as *mut u32) = 0;
+            *(dst_vals.cpu as *mut u32).add(1) = 0;
+        }
+
+        // Direction 1: Compute queue (`flags = 1`) runs a heavy copy chain before writing
+        // `c_to_d_val` into `shared[0]`; Direct queue (`flags = 0`, `wait_other = c_ser`)
+        // must wait on `compute_event` before reading `shared[0]` into `dst_vals[0]`.
+        let mut prod_c = Stream::default();
+        for _ in 0..4 {
+            prod_c.copy((scratch_a.handle, 0), (scratch_b.handle, 0), SCRATCH_BYTES as u64);
+            prod_c.copy((scratch_b.handle, 0), (scratch_a.handle, 0), SCRATCH_BYTES as u64);
+        }
+        prod_c.copy((src_vals.handle, 0), (shared.handle, 0), 4);
+        let c_ser = m.submit_words_with_wait_detailed(prod_c.sealed(), 1, 0).expect("compute producer");
+
+        let mut cons_d = Stream::default();
+        cons_d.copy((shared.handle, 0), (dst_vals.handle, 0), 4);
+        // Also run a heavy direct copy chain before writing `d_to_c_val` into `shared[4]`.
+        for _ in 0..4 {
+            cons_d.copy((scratch_a.handle, 0), (scratch_b.handle, 0), SCRATCH_BYTES as u64);
+            cons_d.copy((scratch_b.handle, 0), (scratch_a.handle, 0), SCRATCH_BYTES as u64);
+        }
+        cons_d.copy((src_vals.handle, 4), (shared.handle, 4), 4);
+        let d_ser = m.submit_words_with_wait_detailed(cons_d.sealed(), 0, c_ser).expect("direct consumer/producer");
+
+        // Direction 2: Compute queue (`flags = 1`, `wait_other = d_ser`) must wait on `event`
+        // before reading `shared[4]` into `dst_vals[4]`.
+        let mut cons_c = Stream::default();
+        cons_c.copy((shared.handle, 4), (dst_vals.handle, 4), 4);
+        let c2_ser = m.submit_words_with_wait_detailed(cons_c.sealed(), 1, d_ser).expect("compute consumer");
+
+        assert!(m.wait(c2_ser, Duration::from_secs(10)) >= c2_ser, "iter {iter}: GPU did not finish");
+        // SAFETY: `c2_ser` completed on the GPU.
+        let (got_d, got_c) = unsafe { (*(dst_vals.cpu as *const u32), *(dst_vals.cpu as *const u32).add(1)) };
+        assert_eq!(got_d, c_to_d_val, "iter {iter}: direct read stale value before compute finished");
+        assert_eq!(got_c, d_to_c_val, "iter {iter}: compute read stale value before direct finished");
+    }
+    assert_eq!(m.errors(), errors_before, "cross-queue async compute test hit GPU errors");
+
+    for h in [scratch_a.handle, scratch_b.handle, src_vals.handle, shared.handle, dst_vals.handle] {
+        m.release(h);
+    }
+}

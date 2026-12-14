@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 40;
+pub(crate) const ABI: u64 = 41;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +406,8 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// Optional async-compute serial on `compute_event` that present must wait on.
+    pub(crate) wait_compute: u64,
 }
 
 #[repr(C)]
@@ -532,6 +534,9 @@ pub(crate) struct SubmitArgs {
     pub(crate) drains: u64,
     pub(crate) drain_empty: u64,
     pub(crate) drain_ns: u64,
+    /// Cross-queue dependency serial on the opposite Metal queue's shared event
+    /// (`compute_event` for direct submits; `event` for async compute submits).
+    pub(crate) wait_other: u64,
 }
 
 #[repr(C)]

@@ -710,10 +710,22 @@ impl Metal {
     /// Unix-call `NTSTATUS` and bridge diagnostic tag (`SubmitArgs::serial`)
     /// when a submission fails.
     pub(crate) fn submit_words_opts_detailed(&self, words: &[u64], flags: u64) -> Result<u64, SubmitFail> {
+        self.submit_words_with_wait_detailed(words, flags, 0)
+    }
+
+    /// Like [`Metal::submit_words_opts_detailed`], encoding a GPU-side shared-event
+    /// wait on the opposite queue up to `wait_other` when `wait_other > 0`.
+    pub(crate) fn submit_words_with_wait_detailed(
+        &self,
+        words: &[u64],
+        flags: u64,
+        wait_other: u64,
+    ) -> Result<u64, SubmitFail> {
         let mut a = SubmitArgs {
             stream: words.as_ptr() as u64,
             words: words.len() as u64,
             flags,
+            wait_other,
             ..Default::default()
         };
         // SAFETY: the entry's struct; the words and the argument bytes they
@@ -967,7 +979,22 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
+    #[allow(dead_code)]
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+        self.present_with_wait(frame, size, texture, overlay, refit, 0);
+    }
+
+    /// Like [`Metal::present`], encoding a GPU wait on `compute_event` up to
+    /// `wait_compute` when `wait_compute > 0`.
+    pub(crate) fn present_with_wait(
+        &self,
+        frame: u64,
+        size: Option<(u32, u32)>,
+        texture: Handle,
+        overlay: Handle,
+        refit: bool,
+        wait_compute: u64,
+    ) {
         crate::drain_before::on_present();
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
@@ -977,7 +1004,15 @@ impl Metal {
         let plugin_overlay = self.sync_plugin_overlay(&mut p);
         let waiting = crate::pipeline::waiting();
         let refit_word = u64::from(refit) | (waiting << 1);
-        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, plugin_overlay, ..Default::default() };
+        let mut args = PresentArgs {
+            frame,
+            refit: refit_word,
+            texture,
+            overlay,
+            plugin_overlay,
+            wait_compute,
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         if args.width > 0 && args.height > 0 {

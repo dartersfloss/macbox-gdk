@@ -12,15 +12,89 @@
 //! smaller one: a Signal behind anything submitted is owed at the last
 //! serial submitted.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::hold::{Held, Item, World};
+use crate::hold::{Held, Item, LaneSync, World};
 use crate::list::metal::SubmittedSegment;
 use crate::object::This;
 use crate::queue::Written;
+
+/// Whether D3D12 compute queues route to a dedicated Metal async-compute queue
+/// (`MACBOX_METAL_ASYNC_COMPUTE=1`, matching `metal-bridge.sh`).
+fn async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_ASYNC_COMPUTE").as_deref() == Ok("1"))
+}
+
+#[inline]
+fn merge_clock(dst: &mut [u64; 2], src: [u64; 2]) {
+    dst[0] = dst[0].max(src[0]);
+    dst[1] = dst[1].max(src[1]);
+}
+
+/// Maps per-lane `ENQUEUED_SEQ` tokens to committed Metal command-buffer
+/// serials so cross-queue waits (`SubmitArgs::wait_other`,
+/// `PresentArgs::wait_compute`) resolve to the exact GPU serial.
+struct LaneSerialMap {
+    last_serial: [u64; 2],
+    pruned_max_seq: [u64; 2],
+    entries: [VecDeque<(u64, u64)>; 2],
+}
+
+impl LaneSerialMap {
+    const fn new() -> Self {
+        Self {
+            last_serial: [0; 2],
+            pruned_max_seq: [0; 2],
+            entries: [VecDeque::new(), VecDeque::new()],
+        }
+    }
+
+    fn record(&mut self, lane: usize, end_seq: u64, serial: u64) {
+        if end_seq == 0 {
+            return;
+        }
+        self.last_serial[lane] = self.last_serial[lane].max(serial);
+        self.entries[lane].push_back((end_seq, serial));
+    }
+
+    fn record_empty(&mut self, lane: usize, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let serial = self.last_serial[lane];
+        self.entries[lane].push_back((seq, serial));
+    }
+
+    fn resolve(&self, lane: usize, seq: u64) -> u64 {
+        if seq == 0 || seq <= self.pruned_max_seq[lane] {
+            return 0;
+        }
+        if let Some(&(_, serial)) = self.entries[lane].iter().find(|&&(end_seq, _)| end_seq >= seq) {
+            serial
+        } else {
+            self.last_serial[lane]
+        }
+    }
+
+    fn prune(&mut self, completed: u64) {
+        for lane in 0..2 {
+            while let Some(&(end_seq, serial)) = self.entries[lane].front() {
+                if serial <= completed {
+                    self.pruned_max_seq[lane] = self.pruned_max_seq[lane].max(end_seq);
+                    self.entries[lane].pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static LANE_SERIALS: Mutex<LaneSerialMap> = Mutex::new(LaneSerialMap::new());
 
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
@@ -68,6 +142,9 @@ struct PendingEntry {
     /// Submission token assigned by `enqueue_submit` (`u64::MAX` while being
     /// enqueued under `BUILDING.read`, `0` for fence-only signals).
     seq: u64,
+    /// Causal `[direct_seq, compute_seq]` vector clock that must complete on
+    /// Metal before this entry's writes/signals are visible across lanes.
+    clock: [u64; 2],
     writes: Vec<(u64, Written, usize)>,
     /// Title-memory virtual address ranges `[start, end)` that `pay()` will
     /// write on the CPU (`write32`/`write64`/`resolve_queries`,
@@ -85,21 +162,23 @@ fn record_pending(
     cpu_ranges: Vec<(usize, usize)>,
     signals: Vec<(usize, u64)>,
     seq: u64,
+    clock: [u64; 2],
 ) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
     let has_cpu = !cpu_ranges.is_empty();
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.push_back(PendingEntry { id, seq, writes, cpu_ranges, signals });
+    p.push_back(PendingEntry { id, seq, clock, writes, cpu_ranges, signals });
     if has_cpu {
         PENDING_CPU_WRITE_ENTRIES.fetch_add(1, Ordering::Release);
     }
     id
 }
 
-fn set_pending_seq(id: u64, seq: u64) {
+fn set_pending_seq_and_clock(id: u64, seq: u64, clock: [u64; 2]) {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = p.iter_mut().rev().find(|e| e.id == id) {
         entry.seq = seq;
+        entry.clock = clock;
     }
 }
 
@@ -185,10 +264,35 @@ fn pending_fence_value(f: usize) -> u64 {
     v
 }
 
+/// Causal clock of the earliest unpaid `PENDING` signal meeting `(fence, value)`.
+fn pending_fence_clock(fence: usize, value: u64) -> Option<[u64; 2]> {
+    let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for e in p.iter() {
+        if e.signals.iter().any(|&(pf, pv)| pf == fence && pv >= value) {
+            return Some(e.clock);
+        }
+    }
+    None
+}
+
+/// Causal clock of the latest unpaid `PENDING` bottom-of-pipe write overlapping `wait`.
+fn pending_value_clock(wait: &crate::hold::ValueWait) -> Option<[u64; 2]> {
+    let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for e in p.iter().rev() {
+        if e.writes.iter().rev().any(|&(at, _, n)| wait.reads(at, n as u64)) {
+            return Some(e.clock);
+        }
+    }
+    None
+}
+
 struct State {
     /// The frame whose viewed textures were brought up to date.
     refreshed: u64,
     held: Held<SubmittedSegment>,
+    /// Per-title-queue causal `[direct_seq, compute_seq]` dependency clock for
+    /// dual-queue Metal async compute (`MACBOX_METAL_ASYNC_COMPUTE=1`).
+    queue_clock: BTreeMap<usize, [u64; 2]>,
 }
 
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
@@ -200,6 +304,8 @@ enum SubmitJob {
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
         is_compute: bool,
+        has_uploads: bool,
+        wait_other_seq: u64,
     },
     Uploads {
         seq: u64,
@@ -216,6 +322,7 @@ enum SubmitJob {
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
         overlay: Option<Arc<super::texture::MetalTexture>>,
+        wait_compute_seq: u64,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -319,7 +426,8 @@ struct CompletionState {
     paid_seq: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
+static STATE: Mutex<State> =
+    Mutex::new(State { refreshed: u64::MAX, held: Held::new(), queue_clock: BTreeMap::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
@@ -400,13 +508,29 @@ pub(crate) fn present(
             enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
         }
     }
+    let wait_compute_seq = if async_compute_enabled() {
+        state()
+            .queue_clock
+            .iter()
+            .filter(|&(&q, _)| !cfg!(test) && !crate::queue::is_compute(q as This))
+            .map(|(_, c)| c[1])
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if crate::snap::needs_sync() || needs_refit {
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, needs_refit);
+        let wait_compute = if wait_compute_seq > 0 {
+            LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).resolve(1, wait_compute_seq)
+        } else {
+            0
+        };
+        m.present_with_wait(frame, size, tex_h, ov_h, needs_refit, wait_compute);
         if crate::snap::needs_sync() {
             super::memory::wait_for_gpu();
             crate::snap::on_metal_present(frame, texture.as_ref());
@@ -428,7 +552,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, wait_compute_seq });
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -562,174 +686,198 @@ fn pump(s: &mut State) -> u32 {
     if super::metal().is_none() {
         return 0;
     }
-    let State { held, .. } = s;
+    let State { held, queue_clock, .. } = s;
+    let async_compute = async_compute_enabled();
+    let clock = std::cell::RefCell::new(queue_clock);
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>, word_count: usize, is_compute: bool| {
-        let capacity = if word_count == 0 { 0 } else { word_count + items.len() - 1 };
-        let mut batch_words: Vec<u64> = Vec::with_capacity(capacity);
-        let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
-        let mut o = Owed::default();
-        let mut any_commands = false;
-        let mut pending_barrier = false;
-        let mut prev_wrote_buf = false;
-        // Hold `BUILDING.read` across `move_epoch` / address resolution AND
-        // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
-        // `BUILDING.write` before sampling `pending_token`) is guaranteed to
-        // capture a token >= this batch's `seq`.
-        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-        let _wrap_cache = super::memory::WrapCacheGuard::enter();
-        for (segment, need_barrier) in items {
-            o.writes.extend_from_slice(&segment.after);
-            let has_commands = !segment.stream.is_empty();
-            if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
-                batch_words.push(if prev_wrote_buf { JOIN_BARRIER } else { JOIN_BARRIER_NO_IND });
-                prev_wrote_buf = false;
-            }
-            if has_commands {
-                // Depth/stencil textures with compute-writable twins and dirty
-                // shadowed typed-buffer SRVs: bring them up to date once in
-                // GPU submission order (only when this segment actually reads
-                // formatted/typed buffers).
-                let mut prelude = super::Stream::default();
-                if segment.reads_typed_buffer && crate::descriptor::metal::has_live_shadow_typed() {
-                    let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
-                    if !dirty.is_empty() {
-                        let mut shadow_emitted = false;
-                        let mut keep_shadows = Vec::with_capacity(dirty.len());
-                        super::memory::collecting_into(&mut o.pins, || {
-                            for tv in dirty {
-                                let Some(sh) = tv.shadow.as_ref() else { continue };
-                                let Some(pl) = super::memory::translate(sh.address, sh.src_bytes) else {
-                                    continue;
-                                };
-                                if (pl.left as u64) < sh.src_bytes {
-                                    continue;
+    let submit_chunk =
+        |items: Vec<(SubmittedSegment, bool)>, word_count: usize, is_compute: bool, queue_id: Option<usize>| {
+            let capacity = if word_count == 0 { 0 } else { word_count + items.len() - 1 };
+            let mut batch_words: Vec<u64> = Vec::with_capacity(capacity);
+            let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
+            let mut o = Owed::default();
+            let mut any_commands = false;
+            let mut pending_barrier = false;
+            let mut prev_wrote_buf = false;
+            // Hold `BUILDING.read` across `move_epoch` / address resolution AND
+            // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
+            // `BUILDING.write` before sampling `pending_token`) is guaranteed to
+            // capture a token >= this batch's `seq`.
+            let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _wrap_cache = super::memory::WrapCacheGuard::enter();
+            for (segment, need_barrier) in items {
+                o.writes.extend_from_slice(&segment.after);
+                let has_commands = !segment.stream.is_empty();
+                if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
+                    batch_words.push(if prev_wrote_buf { JOIN_BARRIER } else { JOIN_BARRIER_NO_IND });
+                    prev_wrote_buf = false;
+                }
+                if has_commands {
+                    // Depth/stencil textures with compute-writable twins and dirty
+                    // shadowed typed-buffer SRVs: bring them up to date once in
+                    // GPU submission order (only when this segment actually reads
+                    // formatted/typed buffers).
+                    let mut prelude = super::Stream::default();
+                    if segment.reads_typed_buffer && crate::descriptor::metal::has_live_shadow_typed() {
+                        let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
+                        if !dirty.is_empty() {
+                            let mut shadow_emitted = false;
+                            let mut keep_shadows = Vec::with_capacity(dirty.len());
+                            super::memory::collecting_into(&mut o.pins, || {
+                                for tv in dirty {
+                                    let Some(sh) = tv.shadow.as_ref() else { continue };
+                                    let Some(pl) = super::memory::translate(sh.address, sh.src_bytes) else {
+                                        continue;
+                                    };
+                                    if (pl.left as u64) < sh.src_bytes {
+                                        continue;
+                                    }
+                                    prelude.shadow_sync(
+                                        (pl.handle, pl.offset),
+                                        sh.address,
+                                        sh.src_bytes,
+                                        sh.dst_buf,
+                                        sh.dst_offset,
+                                        sh.count,
+                                        sh.widen_w,
+                                    );
+                                    keep_shadows.push(tv);
+                                    shadow_emitted = true;
                                 }
-                                prelude.shadow_sync(
-                                    (pl.handle, pl.offset),
-                                    sh.address,
-                                    sh.src_bytes,
-                                    sh.dst_buf,
-                                    sh.dst_offset,
-                                    sh.count,
-                                    sh.widen_w,
-                                );
-                                keep_shadows.push(tv);
-                                shadow_emitted = true;
+                            });
+                            if shadow_emitted {
+                                prelude.barrier_scoped(super::Stream::BARRIER_NO_INDIRECT_BIT);
+                                o.shadows.extend(keep_shadows);
                             }
-                        });
-                        if shadow_emitted {
-                            prelude.barrier_scoped(super::Stream::BARRIER_NO_INDIRECT_BIT);
-                            o.shadows.extend(keep_shadows);
                         }
                     }
-                }
-                for u in &segment.twin_uses {
-                    let Some(newer) = u.depth.twin_newer() else { continue };
-                    let was = newer.load(Ordering::Relaxed);
-                    let (to_depth, after) =
-                        crate::list::metal::twin_submitted(u.first, u.late, u.last, was);
-                    newer.store(after, Ordering::Relaxed);
-                    if crate::snap::trace_queue_twin_on() && crate::snap::is_traced_shadow(&u.depth) {
-                        crate::snap::trace_queue_twin(format!(
-                            "queue_twin h={:#x} {}x{}x{} first={} late={:?} last={:?} was={} to_depth={:?} after={}",
-                            u.depth.handle,
-                            u.depth.width,
-                            u.depth.height,
-                            u.depth.depth_or_layers,
-                            u.first,
-                            u.late,
-                            u.last,
-                            was,
-                            to_depth,
-                            after,
-                        ));
+                    for u in &segment.twin_uses {
+                        let Some(newer) = u.depth.twin_newer() else { continue };
+                        let was = newer.load(Ordering::Relaxed);
+                        let (to_depth, after) =
+                            crate::list::metal::twin_submitted(u.first, u.late, u.last, was);
+                        newer.store(after, Ordering::Relaxed);
+                        if crate::snap::trace_queue_twin_on() && crate::snap::is_traced_shadow(&u.depth) {
+                            crate::snap::trace_queue_twin(format!(
+                                "queue_twin h={:#x} {}x{}x{} first={} late={:?} last={:?} was={} to_depth={:?} after={}",
+                                u.depth.handle,
+                                u.depth.width,
+                                u.depth.height,
+                                u.depth.depth_or_layers,
+                                u.first,
+                                u.late,
+                                u.last,
+                                was,
+                                to_depth,
+                                after,
+                            ));
+                        }
+                        if let Some(to_depth) = to_depth {
+                            u.depth.record_twin_sync(to_depth, &mut prelude);
+                        }
                     }
-                    if let Some(to_depth) = to_depth {
-                        u.depth.record_twin_sync(to_depth, &mut prelude);
+                    if !prelude.is_empty() {
+                        batch_words.extend_from_slice(prelude.sealed());
                     }
-                }
-                if !prelude.is_empty() {
-                    batch_words.extend_from_slice(prelude.sealed());
-                }
-                // The title addresses it names, where they are mapped now;
-                // skip re-resolution when none of this segment's pinned wraps
-                // were unmapped since recording (and no clipped root view saw
-                // an adjacent wrap arrive).
-                let valid = {
-                    let pins = segment.pins.lock().unwrap_or_else(|e| e.into_inner());
-                    super::memory::segment_valid(&pins, segment.unmap_epoch, segment.grow_epoch)
-                };
-                let resolved = if valid {
-                    None
-                } else {
-                    let t0 = stats_timing_on().then(std::time::Instant::now);
-                    let (res, resolved_pins) = super::memory::collecting(|| {
-                        segment.stream.resolved(|va, len, root_view| {
-                            if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
-                        })
-                    });
-                    if let Some(t0) = t0 {
-                        RESOLVE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
+                    // The title addresses it names, where they are mapped now;
+                    // skip re-resolution when none of this segment's pinned wraps
+                    // were unmapped since recording (and no clipped root view saw
+                    // an adjacent wrap arrive).
+                    let valid = {
+                        let pins = segment.pins.lock().unwrap_or_else(|e| e.into_inner());
+                        super::memory::segment_valid(&pins, segment.unmap_epoch, segment.grow_epoch)
+                    };
+                    let resolved = if valid {
+                        None
+                    } else {
+                        let t0 = stats_timing_on().then(std::time::Instant::now);
+                        let (res, resolved_pins) = super::memory::collecting(|| {
+                            segment.stream.resolved(|va, len, root_view| {
+                                if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
+                            })
+                        });
+                        if let Some(t0) = t0 {
+                            RESOLVE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        o.pins.extend_from(resolved_pins);
+                        res
+                    };
+                    segment.expand_rects();
+                    if let Some((w, b)) = resolved {
+                        segment.stream.append_for_frame(&w, &mut batch_words, || segment.cadence_frame);
+                        keep_bytes.push(b);
+                    } else {
+                        segment.stream.append_for_frame(segment.stream.words(), &mut batch_words, || segment.cadence_frame);
                     }
-                    o.pins.extend_from(resolved_pins);
-                    res
-                };
-                segment.expand_rects();
-                if let Some((w, b)) = resolved {
-                    segment.stream.append_for_frame(&w, &mut batch_words, || segment.cadence_frame);
-                    keep_bytes.push(b);
-                } else {
-                    segment.stream.append_for_frame(segment.stream.words(), &mut batch_words, || segment.cadence_frame);
-                }
-                if segment.shadow_dirty_all {
-                    prev_wrote_buf = true;
-                    crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
-                } else {
-                    if segment.shadow_dirty_uav {
+                    if segment.shadow_dirty_all {
                         prev_wrote_buf = true;
-                        crate::descriptor::metal::mark_shadows_dirty_uav_except(&segment.shadows_synced_clean);
+                        crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
+                    } else {
+                        if segment.shadow_dirty_uav {
+                            prev_wrote_buf = true;
+                            crate::descriptor::metal::mark_shadows_dirty_uav_except(&segment.shadows_synced_clean);
+                        }
+                        if !segment.shadow_dirty_ranges.is_empty() {
+                            prev_wrote_buf = true;
+                            crate::descriptor::metal::mark_shadows_dirty_ranges_except(
+                                &segment.shadow_dirty_ranges,
+                                &segment.shadows_synced_clean,
+                            );
+                        }
                     }
-                    if !segment.shadow_dirty_ranges.is_empty() {
-                        prev_wrote_buf = true;
-                        crate::descriptor::metal::mark_shadows_dirty_ranges_except(
-                            &segment.shadow_dirty_ranges,
-                            &segment.shadows_synced_clean,
-                        );
-                    }
+                    any_commands = true;
                 }
-                any_commands = true;
+                o.segments.push(segment);
             }
-            o.segments.push(segment);
-        }
-        let mut cpu_ranges: Vec<(usize, usize)> = Vec::new();
-        for &(at, _, bytes) in &o.writes {
-            let start = at as usize;
-            let end = start.saturating_add(bytes);
-            if end > start {
-                cpu_ranges.push((start, end));
+            let mut cpu_ranges: Vec<(usize, usize)> = Vec::new();
+            for &(at, _, bytes) in &o.writes {
+                let start = at as usize;
+                let end = start.saturating_add(bytes);
+                if end > start {
+                    cpu_ranges.push((start, end));
+                }
             }
-        }
-        for seg in &o.segments {
-            seg.cpu_write_ranges(&mut cpu_ranges);
-        }
-        let pid = if !o.writes.is_empty() || !cpu_ranges.is_empty() {
-            let pid = record_pending(o.writes.clone(), cpu_ranges, Vec::new(), u64::MAX);
-            o.pending_ids.push(pid);
-            Some(pid)
-        } else {
-            None
+            for seg in &o.segments {
+                seg.cpu_write_ranges(&mut cpu_ranges);
+            }
+            let lane = usize::from(is_compute);
+            let mut c = if async_compute {
+                queue_id.and_then(|q| clock.borrow().get(&q).copied()).unwrap_or([0, 0])
+            } else {
+                [0, 0]
+            };
+            let wait_other_seq = if async_compute { c[1 - lane] } else { 0 };
+            let pid = if !o.writes.is_empty() || !cpu_ranges.is_empty() {
+                let pid = record_pending(o.writes.clone(), cpu_ranges, Vec::new(), u64::MAX, c);
+                o.pending_ids.push(pid);
+                Some(pid)
+            } else {
+                None
+            };
+            let seq = enqueue_submit(SubmitJob::Batch {
+                seq: 0,
+                words: batch_words,
+                keep_bytes,
+                owed: o,
+                is_compute,
+                has_uploads: false,
+                wait_other_seq,
+            });
+            if async_compute {
+                c[lane] = c[lane].max(seq);
+                if let Some(q) = queue_id {
+                    clock.borrow_mut().insert(q, c);
+                }
+            }
+            if let Some(pid) = pid {
+                set_pending_seq_and_clock(pid, seq, c);
+            }
         };
-        let seq = enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, is_compute });
-        if let Some(pid) = pid {
-            set_pending_seq(pid, seq);
-        }
-    };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(SubmittedSegment, bool)>, is_compute: bool| {
+    let submit_batch = |items: Vec<(SubmittedSegment, bool)>, is_compute: bool, queue_id: Option<usize>| {
         const FIRST_MAX_SEGS: usize = 24;
         const FIRST_MAX_WORDS: usize = 28_000;
         const NEXT_MAX_SEGS: usize = 128;
@@ -742,7 +890,7 @@ fn pump(s: &mut State) -> u32 {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk), words, is_compute);
+                submit_chunk(std::mem::take(&mut chunk), words, is_compute, queue_id);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -754,7 +902,7 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk, words, is_compute);
+            submit_chunk(chunk, words, is_compute, queue_id);
         }
     };
     let mut run = |queue_id: usize, segments: Vec<SubmittedSegment>| {
@@ -762,11 +910,11 @@ fn pump(s: &mut State) -> u32 {
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
         let is_compute = !cfg!(test) && crate::queue::is_compute(queue_id as This);
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), is_compute);
+        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), is_compute, Some(queue_id));
     };
     let mut run_joined = |queue_id: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
         let is_compute = !cfg!(test) && queue_id.is_some_and(|id| crate::queue::is_compute(id as This));
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), is_compute);
+        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), is_compute, queue_id);
     };
     let leaves = |s: &SubmittedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -778,12 +926,36 @@ fn pump(s: &mut State) -> u32 {
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(SubmittedSegment, bool)], _next: &SubmittedSegment| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
-        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(f, value)], 0);
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(f, value)], 0, [0, 0]);
+        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
+    };
+    let mut on_fence_wait = |q: usize, f: usize, value: u64| {
+        if crate::fence::value(f as This) < value
+            && let Some(src) = pending_fence_clock(f, value)
+        {
+            let mut map = clock.borrow_mut();
+            merge_clock(map.entry(q).or_insert([0, 0]), src);
+        }
+    };
+    let mut on_pending_value_wait = |q: usize, wait: &crate::hold::ValueWait| {
+        if let Some(src) = pending_value_clock(wait) {
+            let mut map = clock.borrow_mut();
+            merge_clock(map.entry(q).or_insert([0, 0]), src);
+        }
+    };
+    let mut signal_from = |q: usize, f: usize, value: u64| {
+        let c = clock.borrow().get(&q).copied().unwrap_or([0, 0]);
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(f, value)], 0, c);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&SubmittedSegment]| false;
+    let lane_sync = async_compute.then(|| LaneSync {
+        on_fence_wait: &mut on_fence_wait,
+        on_pending_value_wait: &mut on_pending_value_wait,
+        signal_from: &mut signal_from,
+    });
     let pumped = held.pump(&mut World {
         read: &read,
         fence: &fence,
@@ -797,6 +969,7 @@ fn pump(s: &mut State) -> u32 {
             pending_leaves: Some(&pending_leaves_check),
             can_join: &can_join,
             run: &mut run_joined,
+            lane_sync,
         }),
     });
     let holding = !held.is_empty();
@@ -1025,7 +1198,12 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
-        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence as usize, value)], 0);
+        let c = if async_compute_enabled() {
+            s.queue_clock.get(&(queue as usize)).copied().unwrap_or([0, 0])
+        } else {
+            [0, 0]
+        };
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence as usize, value)], 0, c);
         enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
     }
 }
@@ -1295,7 +1473,15 @@ fn workers() {
                             if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. })
                                 if !words.is_empty() && stream.words().len().saturating_add(words.len()) <= MAX_MERGED_WORDS) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, mut keep_bytes, mut owed, .. }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch {
+                                seq: b_seq,
+                                words,
+                                mut keep_bytes,
+                                mut owed,
+                                wait_other_seq,
+                                ..
+                            }) = q.pop_front()
+                            else {
                                 unreachable!()
                             };
                             // The upload blit closes and signals its own fence;
@@ -1305,11 +1491,27 @@ fn workers() {
                                 keep_bytes.push(bytes);
                             }
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
+                            SubmitJob::Batch {
+                                seq: up_seq.max(b_seq),
+                                words: combined,
+                                keep_bytes,
+                                owed,
+                                is_compute: false,
+                                has_uploads: true,
+                                wait_other_seq,
+                            }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, is_compute } = job
+                    if let SubmitJob::Batch {
+                        ref mut seq,
+                        ref mut words,
+                        ref mut keep_bytes,
+                        ref mut owed,
+                        is_compute,
+                        ref mut has_uploads,
+                        ref mut wait_other_seq,
+                    } = job
                         && !words.is_empty()
                     {
                         while words.len() < MAX_MERGED_WORDS {
@@ -1328,9 +1530,21 @@ fn workers() {
                                     if *next_c == is_compute && !next.is_empty()
                                         && words.len().saturating_add(next.len()).saturating_add(1) <= MAX_MERGED_WORDS =>
                                 {
-                                    let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, .. }) =
-                                        q.pop_front() else { unreachable!() };
+                                    let Some(SubmitJob::Batch {
+                                        seq: next_seq,
+                                        words: next_words,
+                                        keep_bytes: next_keep,
+                                        owed: next_owed,
+                                        has_uploads: next_uploads,
+                                        wait_other_seq: next_wait,
+                                        ..
+                                    }) = q.pop_front()
+                                    else {
+                                        unreachable!()
+                                    };
                                     *seq = (*seq).max(next_seq);
+                                    *has_uploads |= next_uploads;
+                                    *wait_other_seq = (*wait_other_seq).max(next_wait);
                                     words.push(JOIN_BARRIER);
                                     words.extend_from_slice(&next_words);
                                     keep_bytes.extend(next_keep);
@@ -1345,6 +1559,7 @@ fn workers() {
                                         unreachable!()
                                     };
                                     *seq = (*seq).max(up_seq);
+                                    *has_uploads = true;
                                     words.extend_from_slice(stream.sealed());
                                     owed.staging.extend(staging);
                                 }
@@ -1364,9 +1579,11 @@ fn workers() {
                     }, Ordering::Relaxed);
                 }
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, mut owed, is_compute } => {
+                    SubmitJob::Batch { seq, words, keep_bytes, mut owed, is_compute, has_uploads, wait_other_seq } => {
                         owed.max_seq = owed.max_seq.max(seq);
+                        let lane = usize::from(is_compute);
                         if words.is_empty() {
+                            LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).record_empty(lane, seq);
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
@@ -1391,8 +1608,14 @@ fn workers() {
                             }
                             continue;
                         }
+                        let wait_other = if async_compute_enabled() && wait_other_seq > 0 {
+                            LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).resolve(1 - lane, wait_other_seq)
+                        } else {
+                            0
+                        };
+                        let flags = u64::from(is_compute) | if has_uploads { 2 } else { 0 };
                         let trace = super::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
-                        let res = m.submit_words_opts_detailed(&words, u64::from(is_compute));
+                        let res = m.submit_words_with_wait_detailed(&words, flags, wait_other);
                         if let Some((counts, started)) = trace {
                             counts.submit(started.elapsed());
                         }
@@ -1400,6 +1623,11 @@ fn workers() {
                         let serial = match res {
                             Ok(serial) => {
                                 last_submitted = last_submitted.max(serial);
+                                {
+                                    let mut ls = LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+                                    ls.record(lane, seq, serial);
+                                    ls.prune(m.completed());
+                                }
                                 if sync() {
                                     m.wait(serial, Duration::from_secs(2));
                                 }
@@ -1433,6 +1661,7 @@ fn workers() {
                             match res {
                                 Ok(serial) => {
                                     last_submitted = last_submitted.max(serial);
+                                    LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).record(0, seq, serial);
                                     c.last = c.last.max(serial);
                                     owe(&mut c.owed, serial, Owed { max_seq: seq, staging, ..Default::default() });
                                     OWING.notify_one();
@@ -1476,11 +1705,16 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, overlay, wait_compute_seq } => {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h, false);
+                        let wait_compute = if async_compute_enabled() && wait_compute_seq > 0 {
+                            LANE_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).resolve(1, wait_compute_seq)
+                        } else {
+                            0
+                        };
+                        m.present_with_wait(frame, size, tex_h, ov_h, false, wait_compute);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1610,7 +1844,7 @@ mod tests {
     #[test]
     fn busy_gpu_coalescing_does_not_wait_for_control_jobs_or_idle_gpu() {
         let control = [
-            SubmitJob::Present { frame: 1, size: None, texture: None, overlay: None },
+            SubmitJob::Present { frame: 1, size: None, texture: None, overlay: None, wait_compute_seq: 0 },
             SubmitJob::Signal { fence: 0, value: 1, pending_id: 0 },
             SubmitJob::Sync(Arc::new((Mutex::new(false), Condvar::new()))),
         ];
@@ -1658,8 +1892,8 @@ mod tests {
 
     #[test]
     fn pending_cpu_write_token_matches_overlapping_ranges_only() {
-        let pid_a = record_pending(vec![(0x10004, Written::Value(0x200c), 4)], vec![(0x10004, 0x10008)], Vec::new(), 41);
-        let pid_b = record_pending(Vec::new(), vec![(0x30000, 0x31000)], Vec::new(), 42);
+        let pid_a = record_pending(vec![(0x10004, Written::Value(0x200c), 4)], vec![(0x10004, 0x10008)], Vec::new(), 41, [0, 0]);
+        let pid_b = record_pending(Vec::new(), vec![(0x30000, 0x31000)], Vec::new(), 42, [0, 0]);
         assert_eq!(pending_cpu_write_token(&[(0x20000, 0x21000)]), None);
         assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000)]), Some(41));
         assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000), (0x30800, 0x30900)]), Some(42));
@@ -1745,7 +1979,7 @@ mod tests {
             }
             c.paying = true;
         }
-        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence_ptr as usize, 77)], 0);
+        let pending_id = record_pending(Vec::new(), Vec::new(), vec![(fence_ptr as usize, 77)], 0, [0, 0]);
         enqueue_submit(SubmitJob::Signal { fence: fence_ptr as usize, value: 77, pending_id });
         // Let the submit worker process the Signal job while `paying` is true.
         flush_submits();
@@ -1794,5 +2028,60 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("writer thread");
         rayon_readers.join().expect("rayon reader thread");
+    }
+
+    #[test]
+    fn lane_serial_map_resolves_coalesced_empty_and_pruned_seqs() {
+        let mut map = LaneSerialMap::new();
+        assert_eq!(map.resolve(0, 0), 0);
+        // Coalesced direct batches seq 10..=11 -> serial 50
+        map.record(0, 11, 50);
+        // Empty direct batch seq 12 -> inherits last serial 50
+        map.record_empty(0, 12);
+        // Standalone direct batch seq 14 -> serial 52
+        map.record(0, 14, 52);
+        // Compute batch seq 13 -> serial 51
+        map.record(1, 13, 51);
+
+        assert_eq!(map.resolve(0, 10), 50, "coalesced first seq must resolve to combined serial");
+        assert_eq!(map.resolve(0, 11), 50);
+        assert_eq!(map.resolve(0, 12), 50, "empty batch must resolve to prior serial");
+        assert_eq!(map.resolve(0, 14), 52);
+        assert_eq!(map.resolve(1, 13), 51);
+
+        // Pruning up to completed=50 retires seq <= 12 on lane 0.
+        map.prune(50);
+        assert_eq!(map.resolve(0, 10), 0, "pruned completed seq needs no GPU wait");
+        assert_eq!(map.resolve(0, 12), 0);
+        assert_eq!(map.resolve(0, 14), 52);
+        assert_eq!(map.resolve(1, 13), 51);
+    }
+
+    #[test]
+    fn pending_clock_lookup_propagates_cross_lane_dependencies() {
+        let fence_a = 0x1234_5600usize;
+        let addr_a = 0x7000_0000u64;
+        let pid1 = record_pending(
+            vec![(addr_a, Written::Value(42), 8)],
+            Vec::new(),
+            vec![(fence_a, 3)],
+            10,
+            [4, 10],
+        );
+        let pid2 = record_pending(Vec::new(), Vec::new(), vec![(fence_a, 5)], 12, [6, 12]);
+        assert_eq!(pending_fence_clock(fence_a, 3), Some([4, 10]));
+        assert_eq!(pending_fence_clock(fence_a, 5), Some([6, 12]));
+        let w = crate::hold::ValueWait {
+            address: addr_a,
+            bytes: 8,
+            comparison: 7,
+            reference: 42,
+            mask: u64::MAX,
+        };
+        assert_eq!(pending_value_clock(&w), Some([4, 10]));
+        let mut dst = [1, 2];
+        merge_clock(&mut dst, [4, 10]);
+        assert_eq!(dst, [4, 10]);
+        finish_pending(&[pid1, pid2]);
     }
 }

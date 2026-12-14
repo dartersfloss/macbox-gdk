@@ -163,6 +163,20 @@ pub(crate) struct World<'a, S> {
 
 type FinishOwed<'a, S> = &'a mut dyn FnMut(&[ValueWait], &[&S]) -> bool;
 
+/// Optional cross-lane synchronization hooks used by the Metal dual-queue
+/// (`MACBOX_METAL_ASYNC_COMPUTE=1`) path to keep joined pieces per-queue
+/// and propagate cross-lane fence/value dependencies.
+pub(crate) struct LaneSync<'a> {
+    /// Called when `queue` consumes a `FenceWait(fence, value)` satisfied outside
+    /// `piece` (via `World::fence`, not `piece.signals`).
+    pub(crate) on_fence_wait: &'a mut dyn FnMut(usize, usize, u64),
+    /// Called when `queue` consumes a `ValueWait` not satisfied by `piece.segments`
+    /// (e.g., satisfied by `pending_leaves` on another lane).
+    pub(crate) on_pending_value_wait: &'a mut dyn FnMut(usize, &ValueWait),
+    /// Delivers a `Signal(fence, value)` attributed to title `queue`.
+    pub(crate) signal_from: &'a mut dyn FnMut(usize, usize, u64),
+}
+
 /// mac: what the pump needs to join ready segments of several queues into
 /// one host submission ([`joined`]).
 pub(crate) struct Joining<'a, S> {
@@ -182,6 +196,8 @@ pub(crate) struct Joining<'a, S> {
     /// with whether a barrier goes before it (it joined through the piece's
     /// writes or Signals), the bottom-of-pipe writes included.
     pub(crate) run: &'a mut dyn FnMut(Option<usize>, Vec<(S, bool)>),
+    /// Optional cross-lane synchronization hooks (dual-queue Metal async compute).
+    pub(crate) lane_sync: Option<LaneSync<'a>>,
 }
 
 type SegmentLeaves<'a, S> = &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>;

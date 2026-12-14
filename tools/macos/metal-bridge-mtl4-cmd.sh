@@ -1082,6 +1082,13 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             ? queue_order_fast : (id<MTLEvent>)queue_order_event; \
                         [q4 waitForEvent:_wev value:queue_order_seq]; \
                     } \
+                    if (a->wait_other > 0 && compute_event) { \
+                        u64 _c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire); \
+                        u64 _c_wait = a->wait_other < _c_max ? a->wait_other : _c_max; \
+                        if (_c_wait > 0 && compute_event.signaledValue < _c_wait) { \
+                            [q4 waitForEvent:compute_event value:_c_wait]; \
+                        } \
+                    } \
                     if (rt_event) { \
                         u64 _rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire); \
                         u64 _rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed); \
@@ -1098,8 +1105,13 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     if (compute_event && _c_ser > 0 && compute_event.signaledValue < _c_ser) { \
                         [q4 waitForEvent:compute_event value:_c_ser]; \
                     } \
-                    if (last_upload_serial > completed_serial()) { \
-                        [q4 waitForEvent:event value:last_upload_serial]; \
+                    u64 _d_max = atomic_load_explicit(&last_direct_serial, memory_order_acquire); \
+                    u64 _d_wait = a->wait_other < _d_max ? a->wait_other : _d_max; \
+                    if (last_upload_serial > _d_wait && last_upload_serial > completed_serial()) { \
+                        _d_wait = last_upload_serial; \
+                    } \
+                    if (_d_wait > 0 && event && event.signaledValue < _d_wait) { \
+                        [q4 waitForEvent:event value:_d_wait]; \
                     } \
                     if (rt_tlas_event) { \
                         u64 _tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire); \
@@ -3272,6 +3284,12 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                 id<MTLCommandBuffer> mfx_cb = new_command_buffer(queue, 1, @"mfx-fg");
                                 if (queue_order_event && queue_order_seq > 0)
                                     order_wait(mfx_cb, queue_order_seq);
+                                if (!use_compute && a->wait_other > 0 && compute_event) {
+                                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                                    u64 c_wait = a->wait_other < c_max ? a->wait_other : c_max;
+                                    if (c_wait > 0 && compute_event.signaledValue < c_wait)
+                                        [mfx_cb encodeWaitForEvent:compute_event value:c_wait];
+                                }
                                 if (use_compute && compute_order_event && compute_order_seq > 0)
                                     [mfx_cb encodeWaitForEvent:compute_order_event value:compute_order_seq];
                                 [fg encodeToCommandBuffer:mfx_cb];
@@ -3661,6 +3679,13 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                         ? queue_order_fast : (id<MTLEvent>)queue_order_event;
                     [q4 waitForEvent:_wev value:queue_order_seq];
                 }
+                if (a->wait_other > 0 && compute_event) {
+                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                    u64 c_wait = a->wait_other < c_max ? a->wait_other : c_max;
+                    if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                        [q4 waitForEvent:compute_event value:c_wait];
+                    }
+                }
                 if (rt_event) {
                     u64 rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire);
                     u64 rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
@@ -3675,8 +3700,12 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
                 if (compute_event && c_ser > 0 && compute_event.signaledValue < c_ser)
                     [q4 waitForEvent:compute_event value:c_ser];
-                if (last_upload_serial > completed_serial())
-                    [q4 waitForEvent:event value:last_upload_serial];
+                u64 d_max = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
+                u64 d_wait = a->wait_other < d_max ? a->wait_other : d_max;
+                if (last_upload_serial > d_wait && last_upload_serial > completed_serial())
+                    d_wait = last_upload_serial;
+                if (d_wait > 0 && event && event.signaledValue < d_wait)
+                    [q4 waitForEvent:event value:d_wait];
                 if (rt_tlas_event) {
                     u64 tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
                     if (tv > 0 && rt_tlas_event.signaledValue < tv)

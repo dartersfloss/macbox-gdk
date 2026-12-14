@@ -357,6 +357,7 @@ fn pump(held: &mut Holding, why: Why) {
         pending_leaves: None,
         can_join: &can_join,
         run: &mut run_joined,
+        lane_sync: None,
     });
     let pumped = held.pump(&mut crate::hold::World {
         read: &read,
