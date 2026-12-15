@@ -22,13 +22,132 @@ use crate::list::metal::SubmittedSegment;
 use crate::object::This;
 use crate::queue::Written;
 
+/// Outcome of draining CPU-side completion writes targeting an unmapped/remapped VA range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainOutcome {
+    /// All overlapping pending and held CPU completion writes finished before returning.
+    Drained,
+    /// A wait deadline elapsed; overlapping pre-existing pending/held CPU writes were
+    /// cancelled and deregistered so a late completion cannot touch a remapped VA.
+    TimedOutCancelled,
+}
+
+/// Per-segment cancellation guard preventing a late completion (`pay()`) from
+/// writing into a virtual address range after an unmap timed out and cancelled it.
+///
+/// Lock order: `CpuWriteCancel::ranges` is a leaf lock acquired below
+/// `STATE`, `BUILDING`, and `PENDING` (and outside `HELD_CPU_WRITES` and
+/// `COMPLETION`). Inside `pay()`, `run_if_live` holds `ranges` across the
+/// individual title-memory write (`watch::writing` + copy/write, never
+/// acquiring queue or memory locks) so `cancel()` cannot return while a
+/// cancelled write is still mid-flight on another thread.
+#[derive(Default)]
+pub(crate) struct CpuWriteCancel {
+    ranges: Mutex<Vec<(usize, usize)>>,
+}
+
+impl CpuWriteCancel {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self, intervals: &[(usize, usize)]) {
+        if intervals.is_empty() {
+            return;
+        }
+        let mut guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        for &(s, e) in intervals {
+            if e > s {
+                guard.push((s, e));
+            }
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self, start: usize, end: usize) -> bool {
+        if end <= start {
+            return false;
+        }
+        let guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|&(s, e)| start < e && s < end)
+    }
+
+    pub(crate) fn subtract_from(&self, ranges: &mut Vec<(usize, usize)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            subtract_intervals(ranges, &guard);
+        }
+    }
+
+    pub(crate) fn run_if_live<F: FnOnce()>(&self, start: usize, end: usize, write: F) -> bool {
+        if end <= start {
+            return false;
+        }
+        let guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|&(s, e)| start < e && s < end) {
+            return false;
+        }
+        write();
+        true
+    }
+}
+
+fn subtract_intervals(ranges: &mut Vec<(usize, usize)>, cancelled: &[(usize, usize)]) {
+    if ranges.is_empty() || cancelled.is_empty() {
+        return;
+    }
+    let mut current = std::mem::take(ranges);
+    let mut next = Vec::with_capacity(current.len());
+    for &(cs, ce) in cancelled {
+        if ce <= cs {
+            continue;
+        }
+        next.clear();
+        for (r0, r1) in current.drain(..) {
+            if r1 <= cs || ce <= r0 {
+                next.push((r0, r1));
+            } else {
+                if r0 < cs {
+                    next.push((r0, cs));
+                }
+                if ce < r1 {
+                    next.push((ce, r1));
+                }
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+        if current.is_empty() {
+            break;
+        }
+    }
+    *ranges = current;
+}
+
+#[derive(Clone)]
+struct OwedWrite {
+    address: u64,
+    what: Written,
+    bytes: usize,
+    cancel: Option<Arc<CpuWriteCancel>>,
+}
+
+impl OwedWrite {
+    fn is_cancelled(&self) -> bool {
+        let start = self.address as usize;
+        let end = start.saturating_add(self.bytes);
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled(start, end))
+    }
+}
+
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
 struct Owed {
     serial: u64,
     /// Highest `ENQUEUED_SEQ` submission token included in this completion entry.
     max_seq: u64,
-    writes: Vec<(u64, Written, usize)>,
+    writes: Vec<OwedWrite>,
     signals: Vec<(usize, u64)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
     pending_ids: Vec<u64>,
@@ -63,16 +182,23 @@ impl Owed {
 /// CPU memory / `crate::fence`. Visible to `pump`'s GPU-to-GPU dependency
 /// checks and to `memory::unwrap*` so unmapping/remapping a VA drains any
 /// pending CPU write targeting that VA first.
+/// Per-segment CPU completion write ranges paired with that segment's
+/// cancellation guard inside [`PendingEntry`].
+struct PendingCpuWrite {
+    ranges: Vec<(usize, usize)>,
+    cancel: Arc<CpuWriteCancel>,
+}
+
 struct PendingEntry {
     id: u64,
     /// Submission token assigned by `enqueue_submit` (`u64::MAX` while being
     /// enqueued under `BUILDING.read`, `0` for fence-only signals).
     seq: u64,
-    writes: Vec<(u64, Written, usize)>,
-    /// Title-memory virtual address ranges `[start, end)` that `pay()` will
-    /// write on the CPU (`write32`/`write64`/`resolve_queries`,
-    /// `buffer_downloads`, `texbacks`).
-    cpu_ranges: Vec<(usize, usize)>,
+    writes: Vec<OwedWrite>,
+    /// Per-segment title-memory virtual address ranges `[start, end)` that
+    /// `pay()` will write on the CPU (`write32`/`write64`/`resolve_queries`,
+    /// `buffer_downloads`, `texbacks`), paired with each segment's cancel guard.
+    cpu_writes: Vec<PendingCpuWrite>,
     signals: Vec<(usize, u64)>,
 }
 
@@ -87,19 +213,20 @@ static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
 struct HeldCpuWrite {
     id: u64,
     cpu_ranges: Vec<(usize, usize)>,
+    cancel: Arc<CpuWriteCancel>,
 }
 
 static NEXT_HELD_CPU_ID: AtomicU64 = AtomicU64::new(1);
 static HELD_CPU_WRITE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static HELD_CPU_WRITES: Mutex<Vec<HeldCpuWrite>> = Mutex::new(Vec::new());
 
-fn record_held_cpu_writes(cpu_ranges: Vec<(usize, usize)>) -> u64 {
+fn record_held_cpu_writes(cpu_ranges: Vec<(usize, usize)>, cancel: Arc<CpuWriteCancel>) -> u64 {
     if cpu_ranges.is_empty() {
         return 0;
     }
     let id = NEXT_HELD_CPU_ID.fetch_add(1, Ordering::Relaxed);
     let mut h = HELD_CPU_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    h.push(HeldCpuWrite { id, cpu_ranges });
+    h.push(HeldCpuWrite { id, cpu_ranges, cancel });
     HELD_CPU_WRITE_ENTRIES.fetch_add(1, Ordering::Release);
     id
 }
@@ -139,50 +266,169 @@ pub(crate) fn has_held_cpu_write_overlap(intervals: &[(usize, usize)]) -> bool {
     })
 }
 
+/// Cancels and deregisters all pre-existing held and pending CPU completion
+/// writes overlapping `intervals`.
+///
+/// Linearizes with `pump()` (`record_pending` -> `finish_held_cpu_writes`) by
+/// collecting `HELD_CPU_WRITES` first and `PENDING` second, applying
+/// `CpuWriteCancel::cancel` with zero registry locks held (synchronizing with
+/// any concurrent `pay()`), and finally pruning ONLY entries matching the
+/// collected `Arc<CpuWriteCancel>` instances by `Arc::ptr_eq`. That way, even
+/// if `pump()` moves a segment from `HELD_CPU_WRITES` to `PENDING` between
+/// Pass 1 and Pass 2, Pass 3 still prunes only that segment's ranges without
+/// touching co-batched or post-remap segments.
+pub(crate) fn cancel_overlapping_cpu_writes(intervals: &[(usize, usize)]) {
+    if intervals.is_empty() || !has_pending_or_held_cpu_writes() {
+        return;
+    }
+    let mut to_cancel: Vec<Arc<CpuWriteCancel>> = Vec::new();
+    let mut push_unique = |c: &Arc<CpuWriteCancel>| {
+        if !to_cancel.iter().any(|existing| Arc::ptr_eq(existing, c)) {
+            to_cancel.push(Arc::clone(c));
+        }
+    };
+
+    if HELD_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0 {
+        let h = HELD_CPU_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in h.iter() {
+            if entry
+                .cpu_ranges
+                .iter()
+                .any(|&(r0, r1)| intervals.iter().any(|&(s, e)| r0 < e && s < r1))
+            {
+                push_unique(&entry.cancel);
+            }
+        }
+    }
+    if PENDING_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0 {
+        let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in p.iter() {
+            for cw in &entry.cpu_writes {
+                if cw
+                    .ranges
+                    .iter()
+                    .any(|&(r0, r1)| intervals.iter().any(|&(s, e)| r0 < e && s < r1))
+                {
+                    push_unique(&cw.cancel);
+                }
+            }
+        }
+    }
+
+    if to_cancel.is_empty() {
+        return;
+    }
+    for c in &to_cancel {
+        c.cancel(intervals);
+    }
+
+    if HELD_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0 {
+        let mut h = HELD_CPU_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = h.len();
+        h.retain_mut(|entry| {
+            if to_cancel.iter().any(|tc| Arc::ptr_eq(&entry.cancel, tc)) {
+                subtract_intervals(&mut entry.cpu_ranges, intervals);
+                !entry.cpu_ranges.is_empty()
+            } else {
+                true
+            }
+        });
+        let removed = before - h.len();
+        if removed != 0 {
+            HELD_CPU_WRITE_ENTRIES.fetch_sub(removed, Ordering::Release);
+        }
+    }
+    if PENDING_CPU_WRITE_ENTRIES.load(Ordering::Acquire) != 0 {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleared_cpu = 0usize;
+        for entry in p.iter_mut() {
+            if entry.cpu_writes.is_empty() {
+                continue;
+            }
+            entry.cpu_writes.retain_mut(|cw| {
+                if to_cancel.iter().any(|tc| Arc::ptr_eq(&cw.cancel, tc)) {
+                    subtract_intervals(&mut cw.ranges, intervals);
+                    !cw.ranges.is_empty()
+                } else {
+                    true
+                }
+            });
+            if entry.cpu_writes.is_empty() {
+                cleared_cpu += 1;
+            }
+        }
+        if cleared_cpu != 0 {
+            PENDING_CPU_WRITE_ENTRIES.fetch_sub(cleared_cpu, Ordering::Release);
+        }
+    }
+}
+
 /// Drains held segments whose CPU-side completion writes overlap `intervals`.
 /// Must be called ONLY after releasing `BUILDING` / `WRAPS` locks. Bounded to
 /// 200 ms so a segment waiting on a CPU store from the calling thread cannot
-/// self-deadlock.
-pub(crate) fn drain_held_cpu_writes(intervals: &[(usize, usize)]) {
+/// self-deadlock; on timeout, cancels and deregisters all overlapping stale
+/// CPU writes so subsequent remaps cannot be corrupted by a late completion.
+pub(crate) fn drain_held_cpu_writes(intervals: &[(usize, usize)]) -> DrainOutcome {
+    drain_held_cpu_writes_with_timeout(intervals, Duration::from_millis(200))
+}
+
+pub(crate) fn drain_held_cpu_writes_with_timeout(
+    intervals: &[(usize, usize)],
+    timeout: Duration,
+) -> DrainOutcome {
     if intervals.is_empty() {
-        return;
+        return DrainOutcome::Drained;
     }
-    let deadline = Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + timeout;
     let mut first = true;
     loop {
         if first || pending_cpu_write_token(intervals).is_some() {
-            super::memory::wait_for_gpu();
+            if !super::memory::wait_for_gpu() {
+                cancel_overlapping_cpu_writes(intervals);
+                return DrainOutcome::TimedOutCancelled;
+            }
             first = false;
         }
         run_ready();
         if let Some(tok) = pending_cpu_write_token(intervals) {
-            super::memory::wait_for_serial(tok);
+            if !super::memory::wait_for_serial(tok) {
+                cancel_overlapping_cpu_writes(intervals);
+                return DrainOutcome::TimedOutCancelled;
+            }
             run_ready();
         }
         if !has_held_cpu_write_overlap(intervals) && pending_cpu_write_token(intervals).is_none() {
-            return;
+            return DrainOutcome::Drained;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
+            cancel_overlapping_cpu_writes(intervals);
             static WARNED: AtomicU64 = AtomicU64::new(0);
             if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(?intervals, "metal: held CPU write still waiting after 200ms during unmap");
+                tracing::warn!(
+                    ?intervals,
+                    "metal: held CPU write still waiting after timeout during unmap; cancelled stale writes"
+                );
             }
-            return;
+            return DrainOutcome::TimedOutCancelled;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let sleep_for = deadline.saturating_duration_since(now).min(Duration::from_millis(1));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
     }
 }
 
 fn record_pending(
-    writes: Vec<(u64, Written, usize)>,
-    cpu_ranges: Vec<(usize, usize)>,
+    writes: Vec<OwedWrite>,
+    cpu_writes: Vec<PendingCpuWrite>,
     signals: Vec<(usize, u64)>,
     seq: u64,
 ) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    let has_cpu = !cpu_ranges.is_empty();
+    let has_cpu = !cpu_writes.is_empty();
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.push_back(PendingEntry { id, seq, writes, cpu_ranges, signals });
+    p.push_back(PendingEntry { id, seq, writes, cpu_writes, signals });
     if has_cpu {
         PENDING_CPU_WRITE_ENTRIES.fetch_add(1, Ordering::Release);
     }
@@ -204,7 +450,7 @@ fn finish_pending(ids: &[u64]) {
     let mut removed_cpu = 0usize;
     p.retain(|e| {
         if ids.contains(&e.id) {
-            if !e.cpu_ranges.is_empty() {
+            if !e.cpu_writes.is_empty() {
                 removed_cpu += 1;
             }
             false
@@ -227,13 +473,14 @@ pub(crate) fn pending_cpu_write_token(intervals: &[(usize, usize)]) -> Option<u6
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let mut max_seq = 0u64;
     for entry in p.iter() {
-        if entry.cpu_ranges.is_empty() {
+        if entry.cpu_writes.is_empty() {
             continue;
         }
-        let overlaps = entry
-            .cpu_ranges
-            .iter()
-            .any(|&(r0, r1)| intervals.iter().any(|&(s, e)| r0 < e && s < r1));
+        let overlaps = entry.cpu_writes.iter().any(|cw| {
+            cw.ranges
+                .iter()
+                .any(|&(r0, r1)| intervals.iter().any(|&(s, e)| r0 < e && s < r1))
+        });
         if overlaps {
             let seq = if entry.seq == u64::MAX {
                 ENQUEUED_SEQ.load(Ordering::Acquire)
@@ -249,9 +496,16 @@ pub(crate) fn pending_cpu_write_token(intervals: &[(usize, usize)]) -> Option<u6
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     for e in p.iter().rev() {
-        if let Some(&(at, what, bytes)) = e.writes.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64)) {
-            return Some(match what {
-                Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
+        if let Some(w) = e
+            .writes
+            .iter()
+            .rev()
+            .find(|w| wait.reads(w.address, w.bytes as u64) && !w.is_cancelled())
+        {
+            return Some(match w.what {
+                Written::Value(v) if w.address == wait.address && w.bytes >= usize::from(wait.bytes) => {
+                    wait.holds_for(v)
+                }
                 _ => None,
             });
         }
@@ -364,38 +618,62 @@ pub(crate) fn token_paid(token: u64) -> bool {
 }
 
 /// Ensures any GPU-completed CPU `pay()` obligations up through `token` have
-/// finished executing on the CPU before returning.
-pub(crate) fn wait_paid(token: u64) {
+/// finished executing on the CPU before returning. Returns `true` if paid
+/// within the deadline, `false` on timeout.
+pub(crate) fn wait_paid(token: u64) -> bool {
+    wait_paid_with_timeout(token, Duration::from_secs(2))
+}
+
+pub(crate) fn wait_paid_with_timeout(token: u64, timeout: Duration) -> bool {
     if token_paid(token) {
-        return;
+        return true;
     }
     if COMMITTED_SEQ.load(Ordering::Acquire) < token {
         flush_submits();
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
     loop {
-        complete();
+        try_complete_nonblocking();
         if token_paid(token) {
-            return;
+            return true;
         }
-        {
-            let c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-            if token_paid(token) {
-                return;
-            }
-            if c.paying {
-                let _ = PAID_CV.wait_timeout(c, Duration::from_millis(5));
-                continue;
-            }
-        }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             static WARNED: AtomicU64 = AtomicU64::new(0);
             if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(token, "metal: wait_paid timed out waiting for completion");
             }
-            return;
+            return false;
         }
-        std::thread::sleep(Duration::from_micros(200));
+        let remaining = deadline.saturating_duration_since(now);
+        let mut waited_cv = false;
+        {
+            let c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+            if token_paid(token) {
+                return true;
+            }
+            if c.paying {
+                let _ = PAID_CV.wait_timeout(c, remaining.min(Duration::from_millis(5)));
+                waited_cv = true;
+            }
+        }
+        if token_paid(token) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(token, "metal: wait_paid timed out waiting for completion");
+            }
+            return false;
+        }
+        if !waited_cv {
+            let sleep_for = deadline.saturating_duration_since(now).min(Duration::from_micros(200));
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+        }
     }
 }
 
@@ -612,10 +890,24 @@ impl Drop for PayingGuard {
 /// Pays what every finished serial owes outside any queue lock, serialized in
 /// strict FIFO order; returns whether anything was finished.
 fn complete() -> bool {
+    complete_inner(true)
+}
+
+/// Non-blocking variant for [`wait_paid_with_timeout`]: returns `false`
+/// immediately if another thread already holds `c.paying`, so bounded waits
+/// never block past their deadline on a stalled `pay()`.
+fn try_complete_nonblocking() -> bool {
+    complete_inner(false)
+}
+
+fn complete_inner(wait_if_paying: bool) -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
     let (finished, max_seq) = {
         let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+        if !wait_if_paying && c.paying {
+            return false;
+        }
         while c.paying {
             c = PAID_CV.wait(c).unwrap_or_else(|e| e.into_inner());
         }
@@ -650,15 +942,27 @@ fn complete() -> bool {
 fn pay(owed: Owed) {
     let mut texbacks = Vec::new();
     for seg in &owed.segments {
-        seg.finish_downloads();
-        texbacks.extend_from_slice(&seg.texbacks);
+        seg.finish_downloads(seg.cpu_cancel.as_deref());
+        for b in &seg.texbacks {
+            texbacks.push((Arc::clone(b), seg.cpu_cancel.clone()));
+        }
     }
     if !texbacks.is_empty() {
         crate::texback::land_all_metal(&texbacks);
     }
-    for (address, what, bytes) in owed.writes {
-        let _writing = crate::watch::writing(address as usize, bytes);
-        what.write(address as *mut u8, bytes);
+    for w in owed.writes {
+        let start = w.address as usize;
+        let end = start.saturating_add(w.bytes);
+        let do_write = || {
+            let _writing = crate::watch::writing(start, w.bytes);
+            w.what.write(w.address as *mut u8, w.bytes);
+        };
+        match w.cancel {
+            Some(ref cancel) => {
+                cancel.run_if_live(start, end, do_write);
+            }
+            None => do_write(),
+        }
     }
     for (fence, value) in owed.signals {
         crate::fence::set(fence as This, value);
@@ -689,12 +993,31 @@ fn pump(s: &mut State) -> u32 {
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         let mut held_ids: Vec<u64> = Vec::new();
+        let mut cpu_writes: Vec<PendingCpuWrite> = Vec::new();
         for (mut segment, need_barrier) in items {
             let hid = segment.take_held_cpu_id();
             if hid != 0 {
                 held_ids.push(hid);
             }
-            o.writes.extend_from_slice(&segment.after);
+            let mut seg_ranges = segment.all_cpu_write_ranges();
+            if !seg_ranges.is_empty() {
+                let cancel = segment
+                    .cpu_cancel
+                    .get_or_insert_with(|| Arc::new(CpuWriteCancel::new()))
+                    .clone();
+                cancel.subtract_from(&mut seg_ranges);
+                if !seg_ranges.is_empty() {
+                    cpu_writes.push(PendingCpuWrite { ranges: seg_ranges, cancel });
+                }
+            }
+            for &(address, what, bytes) in &segment.after {
+                o.writes.push(OwedWrite {
+                    address,
+                    what,
+                    bytes,
+                    cancel: segment.cpu_cancel.clone(),
+                });
+            }
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(if prev_wrote_buf { JOIN_BARRIER } else { JOIN_BARRIER_NO_IND });
@@ -818,19 +1141,8 @@ fn pump(s: &mut State) -> u32 {
             }
             o.segments.push(segment);
         }
-        let mut cpu_ranges: Vec<(usize, usize)> = Vec::new();
-        for &(at, _, bytes) in &o.writes {
-            let start = at as usize;
-            let end = start.saturating_add(bytes);
-            if end > start {
-                cpu_ranges.push((start, end));
-            }
-        }
-        for seg in &o.segments {
-            seg.cpu_write_ranges(&mut cpu_ranges);
-        }
-        let pid = if !o.writes.is_empty() || !cpu_ranges.is_empty() {
-            let pid = record_pending(o.writes.clone(), cpu_ranges, Vec::new(), u64::MAX);
+        let pid = if !o.writes.is_empty() || !cpu_writes.is_empty() {
+            let pid = record_pending(o.writes.clone(), cpu_writes, Vec::new(), u64::MAX);
             o.pending_ids.push(pid);
             Some(pid)
         } else {
@@ -888,7 +1200,13 @@ fn pump(s: &mut State) -> u32 {
         submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), is_compute);
     };
     let leaves = |s: &SubmittedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
-        let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
+        let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| {
+            wait.reads(at, n as u64)
+                && !s
+                    .cpu_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.is_cancelled(at as usize, (at as usize).saturating_add(n)))
+        })?;
         Some(match what {
             Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
             _ => None,
@@ -971,7 +1289,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             let waits = segment.waits.clone();
             let held_ranges = segment.all_cpu_write_ranges();
             if !held_ranges.is_empty() {
-                segment.held_cpu_id = record_held_cpu_writes(held_ranges);
+                let cancel = Arc::new(CpuWriteCancel::new());
+                segment.held_cpu_id = record_held_cpu_writes(held_ranges, Arc::clone(&cancel));
+                segment.cpu_cancel = Some(cancel);
             }
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
@@ -1187,7 +1507,9 @@ pub(crate) fn hold(queue: usize, segment: Arc<crate::list::metal::Segment>) {
     let mut submitted = SubmittedSegment::new(segment);
     let held_ranges = submitted.all_cpu_write_ranges();
     if !held_ranges.is_empty() {
-        submitted.held_cpu_id = record_held_cpu_writes(held_ranges);
+        let cancel = Arc::new(CpuWriteCancel::new());
+        submitted.held_cpu_id = record_held_cpu_writes(held_ranges, Arc::clone(&cancel));
+        submitted.cpu_cancel = Some(cancel);
     }
     s.held.push(queue, Item::Segment(submitted, waits));
     pump(&mut s);
@@ -1775,7 +2097,11 @@ mod tests {
 
     #[test]
     fn owed_append_keeps_max_seq() {
-        let mut a = Owed { max_seq: 4, writes: vec![(0x1000, Written::Value(1), 4)], ..Default::default() };
+        let mut a = Owed {
+            max_seq: 4,
+            writes: vec![OwedWrite { address: 0x1000, what: Written::Value(1), bytes: 4, cancel: None }],
+            ..Default::default()
+        };
         let b = Owed { max_seq: 9, signals: vec![(1, 2)], pending_ids: vec![7], ..Default::default() };
         a.append(b);
         assert_eq!(a.max_seq, 9);
@@ -1786,8 +2112,18 @@ mod tests {
 
     #[test]
     fn pending_cpu_write_token_matches_overlapping_ranges_only() {
-        let pid_a = record_pending(vec![(0x10004, Written::Value(0x200c), 4)], vec![(0x10004, 0x10008)], Vec::new(), 41);
-        let pid_b = record_pending(Vec::new(), vec![(0x30000, 0x31000)], Vec::new(), 42);
+        let pid_a = record_pending(
+            vec![OwedWrite { address: 0x10004, what: Written::Value(0x200c), bytes: 4, cancel: None }],
+            vec![PendingCpuWrite { ranges: vec![(0x10004, 0x10008)], cancel: Arc::new(CpuWriteCancel::new()) }],
+            Vec::new(),
+            41,
+        );
+        let pid_b = record_pending(
+            Vec::new(),
+            vec![PendingCpuWrite { ranges: vec![(0x30000, 0x31000)], cancel: Arc::new(CpuWriteCancel::new()) }],
+            Vec::new(),
+            42,
+        );
         assert_eq!(pending_cpu_write_token(&[(0x20000, 0x21000)]), None);
         assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000)]), Some(41));
         assert_eq!(pending_cpu_write_token(&[(0x10000, 0x20000), (0x30800, 0x30900)]), Some(42));
@@ -1927,7 +2263,7 @@ mod tests {
     #[test]
     fn held_cpu_write_registry_detects_overlaps_and_clears_on_finish_or_drop() {
         let addr_a = 0x7100_0000usize;
-        let id = record_held_cpu_writes(vec![(addr_a, addr_a + 8)]);
+        let id = record_held_cpu_writes(vec![(addr_a, addr_a + 8)], Arc::new(CpuWriteCancel::new()));
         assert_ne!(id, 0);
         assert!(has_pending_or_held_cpu_writes());
         assert!(has_held_cpu_write_overlap(&[(addr_a, addr_a + 4)]));
@@ -1940,12 +2276,204 @@ mod tests {
         let seg = Arc::new(crate::list::metal::Segment::default());
         {
             let mut sub = SubmittedSegment::new(seg);
-            sub.held_cpu_id = record_held_cpu_writes(vec![(addr_a + 0x100, addr_a + 0x108)]);
+            let cancel = Arc::new(CpuWriteCancel::new());
+            sub.held_cpu_id = record_held_cpu_writes(vec![(addr_a + 0x100, addr_a + 0x108)], Arc::clone(&cancel));
+            sub.cpu_cancel = Some(cancel);
             assert!(has_held_cpu_write_overlap(&[(addr_a + 0x100, addr_a + 0x108)]));
         }
         assert!(
             !has_held_cpu_write_overlap(&[(addr_a + 0x100, addr_a + 0x108)]),
             "dropping a SubmittedSegment must release its held CPU write entry"
         );
+    }
+
+    #[test]
+    fn wait_paid_respects_deadline_while_paying_is_held() {
+        // Acquire `c.paying = true` (restored via RAII guard even on panic) and
+        // verify `wait_paid_with_timeout` returns `false` within its deadline
+        // rather than looping forever in the `c.paying` branch.
+        {
+            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+            while c.paying {
+                c = PAID_CV.wait(c).unwrap_or_else(|e| e.into_inner());
+            }
+            c.paying = true;
+        }
+        let _guard = PayingGuard(0);
+        let unpaid_token = PAID_SEQ.load(Ordering::Acquire).max(ENQUEUED_SEQ.load(Ordering::Acquire)) + 1;
+        let started = Instant::now();
+        let paid = wait_paid_with_timeout(unpaid_token, Duration::from_millis(40));
+        let elapsed = started.elapsed();
+        assert!(!paid, "wait_paid_with_timeout must report timeout while c.paying is held");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "wait_paid_with_timeout exceeded deadline while c.paying was held: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_overlapping_cpu_writes_subtracts_partial_and_full_intervals() {
+        let base = 0x7200_0000usize;
+        let held_cancel = Arc::new(CpuWriteCancel::new());
+        let hid = record_held_cpu_writes(vec![(base, base + 0x2000)], Arc::clone(&held_cancel));
+        let pend_cancel = Arc::new(CpuWriteCancel::new());
+        let pid = record_pending(
+            vec![OwedWrite {
+                address: (base + 0x4000) as u64,
+                what: Written::Value(0x55),
+                bytes: 8,
+                cancel: Some(Arc::clone(&pend_cancel)),
+            }],
+            vec![PendingCpuWrite {
+                ranges: vec![(base + 0x4000, base + 0x6000)],
+                cancel: Arc::clone(&pend_cancel),
+            }],
+            Vec::new(),
+            999,
+        );
+
+        // Partial cancel of first half shrinks registered range while keeping second half live.
+        cancel_overlapping_cpu_writes(&[(base, base + 0x1000), (base + 0x4000, base + 0x5000)]);
+        assert!(!has_held_cpu_write_overlap(&[(base, base + 0x1000)]));
+        assert!(has_held_cpu_write_overlap(&[(base + 0x1000, base + 0x2000)]));
+        assert_eq!(pending_cpu_write_token(&[(base + 0x4000, base + 0x5000)]), None);
+        assert_eq!(pending_cpu_write_token(&[(base + 0x5000, base + 0x6000)]), Some(999));
+
+        // Cancelled range suppresses writes via `run_if_live`; uncancelled half still runs.
+        let mut ran_cancelled = false;
+        assert!(!held_cancel.run_if_live(base, base + 8, || ran_cancelled = true));
+        assert!(!ran_cancelled);
+        let mut ran_live = false;
+        assert!(held_cancel.run_if_live(base + 0x1000, base + 0x1008, || ran_live = true));
+        assert!(ran_live);
+
+        // Full cancel of remaining half clears both registries completely.
+        cancel_overlapping_cpu_writes(&[(base + 0x1000, base + 0x2000), (base + 0x5000, base + 0x6000)]);
+        assert!(!has_held_cpu_write_overlap(&[(base, base + 0x2000)]));
+        assert_eq!(pending_cpu_write_token(&[(base + 0x4000, base + 0x6000)]), None);
+
+        // A freshly registered post-cancel entry at the same VA is untouched.
+        let fresh_cancel = Arc::new(CpuWriteCancel::new());
+        let fid = record_held_cpu_writes(vec![(base, base + 0x1000)], Arc::clone(&fresh_cancel));
+        assert!(has_held_cpu_write_overlap(&[(base, base + 0x1000)]));
+        assert!(!fresh_cancel.is_cancelled(base, base + 8));
+
+        finish_held_cpu_writes(&[hid, fid]);
+        finish_pending(&[pid]);
+    }
+
+    #[test]
+    fn held_write_past_deadline_remap_then_release_leaves_new_allocation_untouched() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if super::super::metal().is_none() || !crate::watch::wine_darwin() {
+            println!(
+                "SKIPPED held_write_past_deadline_remap_then_release_leaves_new_allocation_untouched: requires macOS Metal"
+            );
+            return;
+        }
+        const PAGE: usize = 64 << 10;
+        const NEW_SENTINEL: u64 = 0x1122_3344_5566_7788;
+        const STALE_MARKER: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        const FRESH_MARKER: u64 = 0x55AA_55AA_1234_5678;
+
+        let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).unwrap();
+        // SAFETY: private test reservation. Both physical pages outlive the view.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let flag_mem =
+            unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_ne!(flag_mem, 0);
+        // SAFETY: committed test pages inside our heap and reservation.
+        unsafe {
+            assert!(heap.alias_view(base, 0, PAGE));
+            (base as *mut u64).write_volatile(0);
+            ((heap.cpu_address() + PAGE) as *mut u64).write_volatile(NEW_SENTINEL);
+            (flag_mem as *mut u64).write_volatile(0);
+        }
+        let (handle, offset, gpu) = heap.slice(0);
+        super::super::memory::wrap_slice(base, PAGE, handle, offset, gpu);
+
+        // Hold a segment behind an unsatisfied ValueWait targeting `base` (page 0).
+        let q = base + 0x500;
+        let wait = crate::hold::ValueWait {
+            address: flag_mem as u64,
+            bytes: 8,
+            comparison: 7,
+            reference: 1,
+            mask: u64::MAX,
+        };
+        let mut stale_seg = crate::list::metal::Segment::default();
+        stale_seg.waits = vec![wait];
+        stale_seg.after.push((base as u64, Written::Value(STALE_MARKER), 8));
+        hold(q, Arc::new(stale_seg));
+        assert!(holds(q), "stale segment must be held behind ValueWait");
+        assert!(has_held_cpu_write_overlap(&[(base, base + PAGE)]));
+
+        // Unmap while the dependency remains unsatisfied past the 200 ms deadline.
+        let (_, outcome) = super::super::memory::unwrap_deferred_batch(&[(base, PAGE)]);
+        assert_eq!(
+            outcome,
+            DrainOutcome::TimedOutCancelled,
+            "unmap must report timeout cancellation when held dependency outlives deadline"
+        );
+        assert!(
+            !has_held_cpu_write_overlap(&[(base, base + PAGE)]),
+            "timed-out overlap must be deregistered after cancellation"
+        );
+
+        // Remap `base` to the second physical page (`NEW_SENTINEL`).
+        // SAFETY: replace `base` with page 1 of our live heap.
+        unsafe {
+            assert!(heap.alias_view(base, PAGE, PAGE));
+            assert_eq!((base as *const u64).read_volatile(), NEW_SENTINEL);
+        }
+
+        // Now release the held dependency and drain the queue to completion.
+        // SAFETY: test-owned ValueWait flag.
+        unsafe { (flag_mem as *mut u64).write_volatile(1) };
+        run_ready();
+        flush_submits();
+        assert!(super::super::memory::wait_for_gpu());
+        assert!(!holds(q), "stale segment must have pumped and completed after release");
+
+        // The remapped allocation at `base` must remain completely untouched.
+        // SAFETY: page 1 is mapped at `base`.
+        let after_stale = unsafe { (base as *const u64).read_volatile() };
+        assert_eq!(
+            after_stale, NEW_SENTINEL,
+            "stale late CPU write corrupted the remapped allocation"
+        );
+
+        // A brand-new segment targeting the remapped VA must still land normally.
+        let mut fresh_seg = crate::list::metal::Segment::default();
+        fresh_seg.after.push((base as u64, Written::Value(FRESH_MARKER), 8));
+        hold(q, Arc::new(fresh_seg));
+        flush_submits();
+        assert!(super::super::memory::wait_for_gpu());
+        // SAFETY: page 1 is still mapped at `base`.
+        let after_fresh = unsafe { (base as *const u64).read_volatile() };
+        assert_eq!(after_fresh, FRESH_MARKER, "new post-remap CPU write must still land");
+
+        // SAFETY: test-owned reservations.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(flag_mem as *mut _, 0, MEM_RELEASE);
+        }
+        drop(heap);
+    }
+
+    #[test]
+    fn cancelled_cpu_writes_suppress_downloads_too() {
+        let mut dst = [0xAAu8; 16];
+        let src = [0x55u8; 16];
+        let mut seg = crate::list::metal::Segment::default();
+        seg.push_test_buffer_download(dst.as_mut_ptr() as u64, src.as_ptr(), dst.len());
+        let cancel = CpuWriteCancel::new();
+        let start = dst.as_ptr() as usize;
+        cancel.cancel(&[(start, start + dst.len())]);
+        seg.finish_downloads(Some(&cancel));
+        assert_eq!(dst, [0xAAu8; 16], "cancelled buffer download must not overwrite destination");
     }
 }

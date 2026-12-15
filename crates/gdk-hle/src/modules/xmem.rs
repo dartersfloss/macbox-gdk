@@ -1850,13 +1850,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             views.push((at, size, slice));
         }
     }
-    let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+    let (batch_wait_serial, batch_drained) = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
     let covered_metal: usize = metal_ranges
         .iter()
         .map(|&(at, size)| (at + size).min(end).saturating_sub(at.max(base)))
         .sum();
-    if covered_metal < len {
-        gdk_gpu::metal_memory_drain_cpu_writes(base, len);
+    let extra_drained = if covered_metal < len {
+        gdk_gpu::metal_memory_drain_cpu_writes(base, len)
+    } else {
+        true
+    };
+    if !batch_drained || !extra_drained {
+        static WARNED: AtomicUsize = AtomicUsize::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                base,
+                len,
+                batch_drained,
+                extra_drained,
+                "xmem: CPU completion write drain timed out during unmap; stale writes cancelled"
+            );
+        }
     }
     if let Some(serial) = batch_wait_serial {
         max_wait_serial = max_wait_serial.max(serial);

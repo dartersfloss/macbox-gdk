@@ -881,17 +881,40 @@ impl MetalBack {
 }
 
 /// Lands completed Metal texture copy-backs in submission order (deduplicating
-/// multiple writes to the same texture within one completed batch).
+/// multiple writes to the same texture within one completed batch). Entries
+/// cancelled by a timed-out unmap/remap are skipped so late copy-backs never
+/// touch a remapped virtual address.
 #[cfg(windows)]
-pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
+pub(crate) fn land_all_metal(
+    backs: &[(Arc<MetalBack>, Option<Arc<crate::metal::queue::CpuWriteCancel>>)],
+) {
     if backs.is_empty() {
         return;
     }
     let started = std::time::Instant::now();
-    let keys: Vec<(usize, usize)> = backs.iter().map(|b| (b.ticket.owner, b.ticket.at)).collect();
-    for (back, lands) in backs.iter().zip(last_of_each(&keys)) {
+    let live: Vec<&(Arc<MetalBack>, Option<Arc<crate::metal::queue::CpuWriteCancel>>)> = backs
+        .iter()
+        .filter(|(b, cancel)| {
+            let (start, end) = b.range();
+            !cancel.as_ref().is_some_and(|c| c.is_cancelled(start, end))
+        })
+        .collect();
+    if live.is_empty() {
+        return;
+    }
+    let keys: Vec<(usize, usize)> = live.iter().map(|(b, _)| (b.ticket.owner, b.ticket.at)).collect();
+    for (&(back, cancel), lands) in live.iter().zip(last_of_each(&keys)) {
         if lands {
-            land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes);
+            let (start, end) = back.range();
+            let do_land = || {
+                land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes);
+            };
+            match cancel {
+                Some(c) => {
+                    c.run_if_live(start, end, do_land);
+                }
+                None => do_land(),
+            }
         } else {
             count(LATER, 1);
         }
@@ -920,7 +943,7 @@ pub(crate) fn catch_up_metal(resource: This) -> bool {
         tracing::warn!(?resource, "a texture mapped to be read: its catch-up copy did not finish");
         return false;
     }
-    land_all_metal(&[back]);
+    land_all_metal(&[(back, None)]);
     true
 }
 

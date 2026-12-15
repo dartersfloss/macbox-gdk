@@ -4593,7 +4593,8 @@ mod tests {
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "metal wait timed out");
         // Release the second texture before landing: its ticket must prevent any write.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
-        crate::texback::land_all_metal(&backs);
+        let backs_with_cancel: Vec<_> = backs.iter().cloned().map(|b| (b, None)).collect();
+        crate::texback::land_all_metal(&backs_with_cancel);
         crate::texback::force(false);
         // SAFETY: the textures' title memory, inside our heap.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
