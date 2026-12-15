@@ -7330,3 +7330,95 @@ fn async_compute_cross_queue_wait_orders_compute_to_direct_and_direct_to_compute
         m.release(h);
     }
 }
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn async_compute_interleaved_tlab_scratch_and_indirect_cut_stress() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "async_compute_interleaved_tlab_scratch_and_indirect_cut_stress";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+
+    // Exercise > 32 interleaved compute + direct submissions with in-flight overlap so
+    // shared TLAB[32], scratch[32], per-queue MTLFence, and K_INDIRECT compute cuts
+    // all wrap around concurrently across `queue` and `compute_queue`.
+    const BATCHES: usize = 48;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let src_args = m.new_buffer(BATCHES * 16).expect("src_args");
+    let words = memory.words();
+    words.fill(0);
+    // SAFETY: `src_args` is shared CPU-writable buffer of `BATCHES * 16` bytes.
+    let args_slice = unsafe { std::slice::from_raw_parts_mut(src_args.cpu as *mut u32, BATCHES * 4) };
+    for i in 0..BATCHES {
+        let groups = (i as u32 % 5) + 1;
+        args_slice[i * 4] = groups;
+        args_slice[i * 4 + 1] = 1;
+        args_slice[i * 4 + 2] = 1;
+        args_slice[i * 4 + 3] = 0;
+    }
+
+    let errors_before = m.errors();
+    let mut last_c = 0u64;
+    let mut last_d = 0u64;
+    let mut last_serial = 0u64;
+    for i in 0..BATCHES {
+        let arg_off = (i * 16) as u64;
+        let ctr_off = (0x2000 + i * 4) as u64;
+        let counter = (w.gpu + ctr_off).to_le_bytes();
+        let is_compute = i % 2 == 0;
+        let mut s = Stream::default();
+        // Copy indirect args into wrapped title memory, emit a buffer barrier
+        // (triggering `K_INDIRECT` cut when `MACBOX_METAL_INDIRECT_COMPUTE_CUT=1`),
+        // then run a counted indirect dispatch that uses both TLAB and scratch rings.
+        s.copy((src_args.handle, arg_off), (w.handle, arg_off), 16);
+        s.barrier();
+        let what = stream::Indirect::Dispatch {
+            pipeline: pipeline.handle,
+            threads: pipeline.threads,
+            heaps: (0, 0),
+            arguments: &counter,
+        };
+        s.indirect(what, (w.handle, arg_off), 16, 1, None, 1 << 20);
+        // Also run a second encoder after a copy to exercise per-queue `MTLFence` updates.
+        s.copy((src_args.handle, arg_off), (w.handle, 0x4000 + arg_off), 16);
+        s.barrier();
+        s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [1, 1, 1]);
+
+        let wait_other = if is_compute { last_d } else { last_c };
+        let ser = m
+            .submit_words_with_wait_detailed(s.sealed(), u64::from(is_compute), wait_other)
+            .unwrap_or_else(|fail| panic!("batch {i} (compute={is_compute}) failed: {fail:?}"));
+        if is_compute {
+            last_c = ser;
+        } else {
+            last_d = ser;
+        }
+        last_serial = ser;
+    }
+    assert!(m.wait(last_serial, Duration::from_secs(15)) >= last_serial, "GPU did not finish stress batches");
+    assert_eq!(m.errors(), errors_before, "async compute TLAB/scratch/indirect-cut stress hit GPU errors");
+    let out = memory.words();
+    for i in 0..BATCHES {
+        let expected = ((i as u32 % 5) + 1) + 1;
+        let got = out[(0x2000 / 4) + i];
+        assert_eq!(got, expected, "batch {i}: wrong counter (TLAB/scratch/fence corruption)");
+    }
+
+    m.release(src_args.handle);
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}

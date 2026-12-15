@@ -286,13 +286,96 @@ fn pending_value_clock(wait: &crate::hold::ValueWait) -> Option<[u64; 2]> {
     None
 }
 
+/// Per-title-queue and cross-lane shared-state causal clocks (`[direct_seq, compute_seq]`)
+/// used under `MACBOX_METAL_ASYNC_COMPUTE=1` to derive `wait_other_seq`.
+struct LaneClocks {
+    queue: BTreeMap<usize, [u64; 2]>,
+    /// Highest `ENQUEUED_SEQ` per lane that marked shadowed typed SRVs dirty.
+    shadow_dirty: [u64; 2],
+    /// Highest `ENQUEUED_SEQ` per lane that emitted `shadow_sync` commands.
+    shadow_sync: [u64; 2],
+    /// Highest `ENQUEUED_SEQ` per lane that accessed or synced a depth texture
+    /// with a compute-writable twin, keyed by `MetalTexture::handle`.
+    twin: BTreeMap<u64, [u64; 2]>,
+}
+
+impl LaneClocks {
+    const fn new() -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            shadow_dirty: [0, 0],
+            shadow_sync: [0, 0],
+            twin: BTreeMap::new(),
+        }
+    }
+
+    /// Computes the causal `[direct_seq, compute_seq]` clock for a chunk on
+    /// `lane` (0 = direct, 1 = compute), merging any cross-lane shadow-sync or
+    /// depth-twin dependencies into the opposite lane's slot.
+    fn merge_chunk_deps(
+        &self,
+        queue_id: Option<usize>,
+        lane: usize,
+        shadow_emitted: bool,
+        reads_live_shadows: bool,
+        twin_handles: &[u64],
+    ) -> [u64; 2] {
+        let mut c = queue_id.and_then(|q| self.queue.get(&q).copied()).unwrap_or([0, 0]);
+        let other = 1 - lane;
+        if shadow_emitted {
+            c[other] = c[other].max(self.shadow_dirty[other]).max(self.shadow_sync[other]);
+        } else if reads_live_shadows {
+            c[other] = c[other].max(self.shadow_sync[other]);
+        }
+        for &h in twin_handles {
+            if let Some(tc) = self.twin.get(&h) {
+                c[other] = c[other].max(tc[other]);
+            }
+        }
+        c
+    }
+
+    /// Records the assigned `seq` for a chunk on `lane` into the queue, shadow,
+    /// and depth-twin clocks, pruning completed depth-twin entries if the map
+    /// grows past its cap.
+    fn record_chunk(
+        &mut self,
+        queue_id: Option<usize>,
+        lane: usize,
+        seq: u64,
+        clock: &mut [u64; 2],
+        shadow_dirtied: bool,
+        shadow_emitted: bool,
+        twin_handles: &[u64],
+        paid_seq: u64,
+    ) {
+        clock[lane] = clock[lane].max(seq);
+        if let Some(q) = queue_id {
+            self.queue.insert(q, *clock);
+        }
+        if shadow_dirtied {
+            self.shadow_dirty[lane] = self.shadow_dirty[lane].max(seq);
+        }
+        if shadow_emitted {
+            self.shadow_sync[lane] = self.shadow_sync[lane].max(seq);
+        }
+        for &h in twin_handles {
+            let entry = self.twin.entry(h).or_default();
+            entry[lane] = entry[lane].max(seq);
+        }
+        if self.twin.len() > 512 {
+            self.twin.retain(|_, tc| tc[0] > paid_seq || tc[1] > paid_seq);
+        }
+    }
+}
+
 struct State {
     /// The frame whose viewed textures were brought up to date.
     refreshed: u64,
     held: Held<SubmittedSegment>,
-    /// Per-title-queue causal `[direct_seq, compute_seq]` dependency clock for
-    /// dual-queue Metal async compute (`MACBOX_METAL_ASYNC_COMPUTE=1`).
-    queue_clock: BTreeMap<usize, [u64; 2]>,
+    /// Per-title-queue and cross-lane causal `[direct_seq, compute_seq]` clocks
+    /// for dual-queue Metal async compute (`MACBOX_METAL_ASYNC_COMPUTE=1`).
+    clocks: LaneClocks,
 }
 
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
@@ -427,7 +510,7 @@ struct CompletionState {
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { refreshed: u64::MAX, held: Held::new(), queue_clock: BTreeMap::new() });
+    Mutex::new(State { refreshed: u64::MAX, held: Held::new(), clocks: LaneClocks::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
@@ -510,7 +593,8 @@ pub(crate) fn present(
     }
     let wait_compute_seq = if async_compute_enabled() {
         state()
-            .queue_clock
+            .clocks
+            .queue
             .iter()
             .filter(|&(&q, _)| !cfg!(test) && !crate::queue::is_compute(q as This))
             .map(|(_, c)| c[1])
@@ -686,9 +770,9 @@ fn pump(s: &mut State) -> u32 {
     if super::metal().is_none() {
         return 0;
     }
-    let State { held, queue_clock, .. } = s;
+    let State { held, clocks, .. } = s;
     let async_compute = async_compute_enabled();
-    let clock = std::cell::RefCell::new(queue_clock);
+    let clocks = std::cell::RefCell::new(clocks);
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk =
         |items: Vec<(SubmittedSegment, bool)>, word_count: usize, is_compute: bool, queue_id: Option<usize>| {
@@ -699,6 +783,10 @@ fn pump(s: &mut State) -> u32 {
             let mut any_commands = false;
             let mut pending_barrier = false;
             let mut prev_wrote_buf = false;
+            let mut chunk_shadow_emitted = false;
+            let mut chunk_reads_live_shadows = false;
+            let mut chunk_shadow_dirtied = false;
+            let mut chunk_twin_handles: Vec<u64> = Vec::new();
             // Hold `BUILDING.read` across `move_epoch` / address resolution AND
             // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
             // `BUILDING.write` before sampling `pending_token`) is guaranteed to
@@ -719,6 +807,7 @@ fn pump(s: &mut State) -> u32 {
                     // formatted/typed buffers).
                     let mut prelude = super::Stream::default();
                     if segment.reads_typed_buffer && crate::descriptor::metal::has_live_shadow_typed() {
+                        chunk_reads_live_shadows = true;
                         let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
                         if !dirty.is_empty() {
                             let mut shadow_emitted = false;
@@ -746,6 +835,7 @@ fn pump(s: &mut State) -> u32 {
                                 }
                             });
                             if shadow_emitted {
+                                chunk_shadow_emitted = true;
                                 prelude.barrier_scoped(super::Stream::BARRIER_NO_INDIRECT_BIT);
                                 o.shadows.extend(keep_shadows);
                             }
@@ -753,6 +843,9 @@ fn pump(s: &mut State) -> u32 {
                     }
                     for u in &segment.twin_uses {
                         let Some(newer) = u.depth.twin_newer() else { continue };
+                        if async_compute && !chunk_twin_handles.contains(&u.depth.handle) {
+                            chunk_twin_handles.push(u.depth.handle);
+                        }
                         let was = newer.load(Ordering::Relaxed);
                         let (to_depth, after) =
                             crate::list::metal::twin_submitted(u.first, u.late, u.last, was);
@@ -812,14 +905,17 @@ fn pump(s: &mut State) -> u32 {
                     }
                     if segment.shadow_dirty_all {
                         prev_wrote_buf = true;
+                        chunk_shadow_dirtied = true;
                         crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
                     } else {
                         if segment.shadow_dirty_uav {
                             prev_wrote_buf = true;
+                            chunk_shadow_dirtied = true;
                             crate::descriptor::metal::mark_shadows_dirty_uav_except(&segment.shadows_synced_clean);
                         }
                         if !segment.shadow_dirty_ranges.is_empty() {
                             prev_wrote_buf = true;
+                            chunk_shadow_dirtied = true;
                             crate::descriptor::metal::mark_shadows_dirty_ranges_except(
                                 &segment.shadow_dirty_ranges,
                                 &segment.shadows_synced_clean,
@@ -843,7 +939,13 @@ fn pump(s: &mut State) -> u32 {
             }
             let lane = usize::from(is_compute);
             let mut c = if async_compute {
-                queue_id.and_then(|q| clock.borrow().get(&q).copied()).unwrap_or([0, 0])
+                clocks.borrow().merge_chunk_deps(
+                    queue_id,
+                    lane,
+                    chunk_shadow_emitted,
+                    chunk_reads_live_shadows,
+                    &chunk_twin_handles,
+                )
             } else {
                 [0, 0]
             };
@@ -865,10 +967,16 @@ fn pump(s: &mut State) -> u32 {
                 wait_other_seq,
             });
             if async_compute {
-                c[lane] = c[lane].max(seq);
-                if let Some(q) = queue_id {
-                    clock.borrow_mut().insert(q, c);
-                }
+                clocks.borrow_mut().record_chunk(
+                    queue_id,
+                    lane,
+                    seq,
+                    &mut c,
+                    chunk_shadow_dirtied,
+                    chunk_shadow_emitted,
+                    &chunk_twin_handles,
+                    PAID_SEQ.load(Ordering::Acquire),
+                );
             }
             if let Some(pid) = pid {
                 set_pending_seq_and_clock(pid, seq, c);
@@ -933,18 +1041,18 @@ fn pump(s: &mut State) -> u32 {
         if crate::fence::value(f as This) < value
             && let Some(src) = pending_fence_clock(f, value)
         {
-            let mut map = clock.borrow_mut();
-            merge_clock(map.entry(q).or_insert([0, 0]), src);
+            let mut c = clocks.borrow_mut();
+            merge_clock(c.queue.entry(q).or_insert([0, 0]), src);
         }
     };
     let mut on_pending_value_wait = |q: usize, wait: &crate::hold::ValueWait| {
         if let Some(src) = pending_value_clock(wait) {
-            let mut map = clock.borrow_mut();
-            merge_clock(map.entry(q).or_insert([0, 0]), src);
+            let mut c = clocks.borrow_mut();
+            merge_clock(c.queue.entry(q).or_insert([0, 0]), src);
         }
     };
     let mut signal_from = |q: usize, f: usize, value: u64| {
-        let c = clock.borrow().get(&q).copied().unwrap_or([0, 0]);
+        let c = clocks.borrow().queue.get(&q).copied().unwrap_or([0, 0]);
         let pending_id = record_pending(Vec::new(), Vec::new(), vec![(f, value)], 0, c);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
@@ -1199,7 +1307,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         pump(&mut s);
     } else {
         let c = if async_compute_enabled() {
-            s.queue_clock.get(&(queue as usize)).copied().unwrap_or([0, 0])
+            s.clocks.queue.get(&(queue as usize)).copied().unwrap_or([0, 0])
         } else {
             [0, 0]
         };
@@ -2083,5 +2191,50 @@ mod tests {
         merge_clock(&mut dst, [4, 10]);
         assert_eq!(dst, [4, 10]);
         finish_pending(&[pid1, pid2]);
+    }
+
+    #[test]
+    fn lane_clocks_order_cross_lane_shadow_sync_and_depth_twins() {
+        let mut clocks = LaneClocks::new();
+        let q_direct = 1usize;
+        let q_compute = 2usize;
+
+        // Direct marks shadows dirty at seq 10.
+        let mut c0 = clocks.merge_chunk_deps(Some(q_direct), 0, false, false, &[]);
+        assert_eq!(c0[1], 0);
+        clocks.record_chunk(Some(q_direct), 0, 10, &mut c0, true, false, &[], 0);
+
+        // Independent compute batch drains dirty shadows and emits shadow_sync at seq 11:
+        // must wait on direct seq 10.
+        let mut c1 = clocks.merge_chunk_deps(Some(q_compute), 1, true, true, &[]);
+        assert_eq!(c1[0], 10, "compute shadow_sync must wait on direct shadow dirty write");
+        clocks.record_chunk(Some(q_compute), 1, 11, &mut c1, false, true, &[], 0);
+
+        // Next direct batch reads live shadows (already clean, no shadow_sync emitted):
+        // must still wait on compute seq 11 that ran shadow_sync.
+        let mut c2 = clocks.merge_chunk_deps(Some(q_direct), 0, false, true, &[]);
+        assert_eq!(c2[1], 11, "direct typed read must wait on compute shadow_sync");
+        clocks.record_chunk(Some(q_direct), 0, 12, &mut c2, false, false, &[], 0);
+
+        // Depth twin handle H touched on direct at seq 20, then compute at seq 21, then direct at seq 22.
+        let h = 0x5555u64;
+        let mut t0 = clocks.merge_chunk_deps(Some(q_direct), 0, false, false, &[h]);
+        clocks.record_chunk(Some(q_direct), 0, 20, &mut t0, false, false, &[h], 0);
+
+        let mut t1 = clocks.merge_chunk_deps(Some(q_compute), 1, false, false, &[h]);
+        assert_eq!(t1[0], 20, "compute depth-twin use must wait on direct depth-twin write");
+        clocks.record_chunk(Some(q_compute), 1, 21, &mut t1, false, false, &[h], 0);
+
+        let mut t2 = clocks.merge_chunk_deps(Some(q_direct), 0, false, false, &[h]);
+        assert_eq!(t2[1], 21, "direct depth-twin use must wait on compute depth-twin write");
+        clocks.record_chunk(Some(q_direct), 0, 22, &mut t2, false, false, &[h], 0);
+
+        // Pruning retired twin handles once map exceeds 512 entries.
+        for i in 1..=520u64 {
+            let mut tc = [0, 0];
+            clocks.record_chunk(None, 0, 100 + i, &mut tc, false, false, &[0x1000 + i], 500);
+        }
+        assert!(clocks.twin.len() <= 512, "completed depth-twin entries should be pruned");
+        assert!(!clocks.twin.contains_key(&h), "completed entry seq <= paid_seq should be pruned");
     }
 }

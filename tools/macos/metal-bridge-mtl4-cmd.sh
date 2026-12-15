@@ -2583,7 +2583,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     u64 cur_done = done_contiguous;
                     os_unfair_lock_unlock(&done_lock);
                     u64 ev_val = event.signaledValue;
-                    detile_done_serial = (last_compute_serial > 0) ? cur_done : (cur_done > ev_val ? cur_done : ev_val);
+                    u64 c_last = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                    detile_done_serial = (c_last > 0) ? cur_done : (cur_done > ev_val ? cur_done : ev_val);
                     detile_done_loaded = 1;
                 }
                 const u64 DETILE_CHUNK_MAX = 32ull << 20, DETILE_JOBS_MAX = 4096ull;
