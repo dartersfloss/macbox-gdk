@@ -360,6 +360,14 @@ pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Optio
     }
 }
 
+/// Drains any pending or held Metal CPU completion writes targeting `[at, at + len)`.
+#[cfg(windows)]
+pub fn metal_memory_drain_cpu_writes(at: usize, len: usize) {
+    if metal::on() && at != 0 && len != 0 {
+        metal::memory::drain_cpu_writes(at, len);
+    }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {

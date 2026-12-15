@@ -96,6 +96,12 @@ pub(crate) fn metal_if_loaded() -> Option<&'static Metal> {
 /// Words the library writes: the last serial the GPU finished, and how many
 /// command buffers ended in an error.
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Highest serial confirmed finished by [`Metal::wait`] (`event.signaledValue`
+/// on single-queue Metal can lead `COMPLETED`, which is updated asynchronously
+/// by Metal's `addCompletedHandler:` dispatch queue). Kept separate from
+/// `COMPLETED` so C's `atomic_store_explicit` in `mark_serial_done` can never
+/// move `Metal::completed()` backwards.
+static DONE_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
@@ -729,9 +735,9 @@ impl Metal {
         }
     }
 
-    /// The last serial the GPU finished (one atomic load).
+    /// The last serial the GPU finished (monotonic across `COMPLETED` and `wait`).
     pub(crate) fn completed(&self) -> u64 {
-        COMPLETED.load(Ordering::Acquire)
+        COMPLETED.load(Ordering::Acquire).max(DONE_HIGH_WATER.load(Ordering::Acquire))
     }
 
     /// Command buffers that ended in an error so far.
@@ -745,6 +751,9 @@ impl Metal {
         let mut a = WaitArgs { serial, timeout_ms: timeout.as_millis() as u64, done: 0 };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Wait, &mut a) };
+        if a.done != 0 {
+            DONE_HIGH_WATER.fetch_max(a.done, Ordering::Release);
+        }
         a.done
     }
 

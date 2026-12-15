@@ -7263,3 +7263,176 @@ fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_s
         m.release(h);
     }
 }
+
+#[test]
+fn wrap_writable_concurrent_with_tracker_drop_leaves_unwatched_page_writable() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    const LEN: usize = 1 << 16;
+    struct WatchedMem(*mut u8);
+    impl Drop for WatchedMem {
+        fn drop(&mut self) {
+            // SAFETY: test-owned VirtualAlloc allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+    let Some(_m) = bridge("wrap_writable_concurrent_with_tracker_drop_leaves_unwatched_page_writable") else {
+        return;
+    };
+    // SAFETY: fresh write-watch allocation owned by `mem`.
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+        .cast::<u8>();
+    assert!(!raw.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+    let mem = WatchedMem(raw);
+    let base = mem.0 as usize;
+    let query_protect = |at: usize| -> u32 {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect
+    };
+
+    // Deterministic sequence: arm a page PAGE_READONLY via `watch`, wrap it,
+    // then drop the tracker (mirroring `follow_retrack` / `Tracked::drop_many`).
+    // Because `wrap_writable_opts` coordinates via `watch::writing`, dropping
+    // the tracker must leave the unwatched page PAGE_READWRITE (never restored
+    // to a stale PAGE_READONLY).
+    let tracker = crate::watch::track(base, LEN, true).expect("watch::track");
+    let _ = tracker.take(base, base + LEN);
+    assert!(
+        crate::watch::page_state(base / crate::watch::PAGE).0,
+        "watch did not arm protection on tracked page"
+    );
+    memory::wrap(base, LEN);
+    drop(tracker);
+    assert!(
+        !crate::watch::page_state(base / crate::watch::PAGE).0,
+        "watch still marks dropped page protected"
+    );
+    assert_eq!(query_protect(base), PAGE_READWRITE, "unwatched page stayed PAGE_READONLY after wrap + drop");
+    // Direct CPU write must succeed without faulting.
+    // SAFETY: `mem` owns `LEN` writable bytes.
+    unsafe {
+        (base as *mut u32).write_volatile(0x1234_5678);
+        assert_eq!((base as *const u32).read_volatile(), 0x1234_5678);
+    }
+    memory::unwrap(base, 0);
+
+    // Concurrent stress: repeatedly re-arm + drop trackers on one thread while
+    // wrapping/unwrapping on the main thread, then verify the final unwatched
+    // page is writable.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let dropper = std::thread::spawn(move || {
+        while !stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(tr) = crate::watch::track(base, LEN, true) {
+                let _ = tr.take(base, base + LEN);
+                std::thread::yield_now();
+                drop(tr);
+            }
+        }
+    });
+    for _ in 0..32 {
+        memory::wrap(base, LEN);
+        memory::unwrap(base, 0);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    dropper.join().expect("dropper thread");
+    assert_eq!(query_protect(base), PAGE_READWRITE, "concurrent wrap/drop left unwatched page PAGE_READONLY");
+    // SAFETY: `mem` owns `LEN` writable bytes.
+    unsafe {
+        ((base + 4) as *mut u32).write_volatile(0xDEAD_BEEF);
+        assert_eq!(((base + 4) as *const u32).read_volatile(), 0xDEAD_BEEF);
+    }
+    drop(mem);
+}
+
+#[test]
+fn unwrap_zero_len_walks_allocation_across_watch_split_protections_and_drains_late_write() {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let Some(m) = bridge("unwrap_zero_len_walks_allocation_across_watch_split_protections_and_drains_late_write") else {
+        return;
+    };
+    const PAGE: usize = 1 << 16;
+    const TOTAL: usize = 4 * PAGE;
+    let memory = Memory::new(TOTAL);
+    let base = memory.at as usize;
+    let mut old = 0u32;
+
+    // Split 1 (like MACBOX_TEX_FOLLOW_MIN=1): pages 0..2 RW, pages 2..4 RO.
+    assert_ne!(unsafe { VirtualProtect((base + 2 * PAGE) as *const _, 2 * PAGE, PAGE_READONLY, &mut old) }, 0);
+    assert_eq!(
+        memory::allocation_size(base),
+        Some(TOTAL),
+        "allocation_size must walk past RW->RO protection boundary"
+    );
+    assert_ne!(unsafe { VirtualProtect((base + 2 * PAGE) as *const _, 2 * PAGE, PAGE_READWRITE, &mut old) }, 0);
+
+    // Split 2: page 0 RO, pages 1..4 RW.
+    assert_ne!(unsafe { VirtualProtect(base as *const _, PAGE, PAGE_READONLY, &mut old) }, 0);
+    assert_eq!(
+        memory::allocation_size(base),
+        Some(TOTAL),
+        "allocation_size must walk past RO->RW protection boundary"
+    );
+
+    // Wrap ONLY page 0 (leaving page 3 unwrapped, so `unwrap_len` sees only 64 KiB)
+    // and submit a heavy GPU batch whose bottom-of-pipe CPU write targets page 3.
+    memory::wrap(base, PAGE);
+    let target = (base + 3 * PAGE) as u64;
+    let scratch_a = m.new_buffer(4 << 20).expect("scratch_a");
+    let scratch_b = m.new_buffer(4 << 20).expect("scratch_b");
+    let mut seg = crate::list::metal::Segment::default();
+    for _ in 0..8 {
+        seg.stream.copy((scratch_a.handle, 0), (scratch_b.handle, 0), 4 << 20);
+        seg.stream.copy((scratch_b.handle, 0), (scratch_a.handle, 0), 4 << 20);
+    }
+    seg.after = vec![(target, crate::queue::Written::Value(0xABCD_1234), 4)];
+    let q = base + 0x300;
+    queue::hold(q, std::sync::Arc::new(seg));
+
+    // `unwrap(base, 0)` must walk the full 256 KiB allocation across the RO->RW split
+    // and drain the pending CPU write targeting page 3 BEFORE returning.
+    memory::unwrap(base, 0);
+    // SAFETY: `unwrap` drained the pending CPU write before returning.
+    let landed = unsafe { (target as *const u32).read_volatile() };
+    assert_eq!(landed, 0xABCD_1234, "unwrap(base, 0) returned before pending write in page 3 landed");
+
+    // Restore page 0 to RW before drop.
+    assert_ne!(unsafe { VirtualProtect(base as *const _, PAGE, PAGE_READWRITE, &mut old) }, 0);
+    m.release(scratch_a.handle);
+    m.release(scratch_b.handle);
+}
+
+#[test]
+fn drain_cpu_writes_waits_for_held_segment_behind_value_wait() {
+    let Some(_m) = bridge("drain_cpu_writes_waits_for_held_segment_behind_value_wait") else { return };
+    let memory = Memory::new(1 << 16);
+    let flag = memory.at as u64;
+    let target = flag + 128;
+    let q = memory.at as usize + 0x400;
+    let wait = crate::hold::ValueWait { address: flag, bytes: 8, comparison: 7, reference: 1, mask: u64::MAX };
+    queue::hold(q, held_segment(vec![wait], target, 0xCAFE_BABE_1234_5678));
+    assert!(queue::holds(q), "segment should be held behind ValueWait");
+    assert!(
+        queue::has_held_cpu_write_overlap(&[(target as usize, target as usize + 8)]),
+        "held segment CPU write must be visible before pumping"
+    );
+
+    // Satisfy the ValueWait from another thread after a short delay while
+    // `drain_cpu_writes` drains the target VA.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        // SAFETY: test-owned memory word.
+        unsafe { (flag as *mut u64).write_volatile(1) };
+    });
+    memory::drain_cpu_writes(target as usize, 8);
+    releaser.join().expect("releaser thread");
+
+    // SAFETY: `drain_cpu_writes` waited for the held segment to pump and pay.
+    let got = unsafe { (target as *const u64).read_volatile() };
+    assert_eq!(got, 0xCAFE_BABE_1234_5678, "drain_cpu_writes returned before held segment write landed");
+    assert!(!queue::has_held_cpu_write_overlap(&[(target as usize, target as usize + 8)]));
+}

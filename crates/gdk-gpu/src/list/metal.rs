@@ -925,12 +925,36 @@ pub(crate) struct SubmittedSegment {
     segment: Arc<Segment>,
     /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
     pub(crate) cadence_frame: u64,
+    /// Registration id in `metal::queue::HELD_CPU_WRITES` while this segment is
+    /// sitting in `STATE.held` (0 once handed off to `PENDING` or if it has no
+    /// CPU-side completion writes).
+    pub(crate) held_cpu_id: u64,
 }
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { segment, cadence_frame: 0 }
+        Self { segment, cadence_frame: 0, held_cpu_id: 0 }
+    }
+
+    pub(crate) fn take_held_cpu_id(&mut self) -> u64 {
+        std::mem::replace(&mut self.held_cpu_id, 0)
+    }
+
+    /// All title-memory virtual address ranges `[start, end)` that `pay()` will
+    /// write on the CPU when this segment completes (`after` bottom-of-pipe
+    /// writes, `buffer_downloads`, and `texbacks`).
+    pub(crate) fn all_cpu_write_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(at, _, bytes) in &self.segment.after {
+            let start = at as usize;
+            let end = start.saturating_add(bytes);
+            if end > start {
+                out.push((start, end));
+            }
+        }
+        self.segment.cpu_write_ranges(&mut out);
+        out
     }
 }
 
@@ -943,6 +967,10 @@ impl Deref for SubmittedSegment {
 
 impl Drop for SubmittedSegment {
     fn drop(&mut self) {
+        if self.held_cpu_id != 0 {
+            crate::metal::queue::finish_held_cpu_writes(&[self.held_cpu_id]);
+            self.held_cpu_id = 0;
+        }
         self.segment.in_flight.fetch_sub(1, Ordering::Release);
     }
 }

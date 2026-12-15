@@ -1851,6 +1851,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         }
     }
     let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+    let covered_metal: usize = metal_ranges
+        .iter()
+        .map(|&(at, size)| (at + size).min(end).saturating_sub(at.max(base)))
+        .sum();
+    if covered_metal < len {
+        gdk_gpu::metal_memory_drain_cpu_writes(base, len);
+    }
     if let Some(serial) = batch_wait_serial {
         max_wait_serial = max_wait_serial.max(serial);
     }
